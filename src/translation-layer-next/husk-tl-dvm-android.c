@@ -9,7 +9,10 @@
 #define _DARWIN_C_SOURCE
 #include "husk-tl-dvm-javaapp.h"
 #include "husk-tl-dvm-gl.h"
+#include "husk-tl-aosp.h"
+#include "husk-tl-dvm.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -37,8 +40,8 @@ static struct {
     atomic_bool ended, paused, render_requested;
     jobj *gl_view, *gl_renderer;
     int gl_version;
-    pthread_t gl_thread;
-    bool gl_started;
+    pthread_t gl_thread, app_thread;
+    bool gl_started, app_started, gl_thread_started;   /* gl_started: the app's GLSurfaceView renderer was handed over (N_startGL) */
     jobj *content;
     char fwres[1024];
     tl_zip fwres_zip; bool fwres_tried, fwres_ok;
@@ -314,6 +317,7 @@ NAT(N_setAppClassLoader) { (void)self; (void)ret; dvm_set_app_loader(a[0].l); re
 /* The NDK's ALooper for a Java Looper's thread: native code that asks for its UI thread's looper (ALooper_forThread) and watches
  * file descriptors on it (Unity 6, GameActivity-style code) has its callbacks run between that thread's messages */
 NAT(N_looperPrepare) { (void)self; (void)a; (void)ret; void *(*prep)(int) = tl_bionic_find("ALooper_prepare"); if (prep) prep(0); return true; }
+NAT(N_sessionEnded) { (void)self; (void)a; *ret = I(atomic_load(&A.ended) ? 1 : 0); return true; }
 NAT(N_looperPoll)
 {
     (void)self; (void)a;
@@ -391,6 +395,11 @@ void tl_javaapp_text(const char *utf8) { if (utf8 && *utf8) text_push("t", utf8)
 void tl_javaapp_text_delete(void) { text_push("d", NULL); }
 void tl_javaapp_text_action(void) { text_push("e", NULL); }
 void tl_javaapp_keyboard_closed(void) { text_push("h", NULL); }
+void tl_javaapp_documents_picked(const char *const *paths, int n)
+{
+    for (int i = 0; i < n; i++) if (paths[i] && *paths[i]) text_push("f", paths[i]);
+    text_push("F", NULL);
+}
 void tl_javaapp_set_insets(int l, int t, int r, int b, int ime)
 {
     A.insets[0] = l; A.insets[1] = t; A.insets[2] = r; A.insets[3] = b; A.insets[4] = ime;
@@ -422,8 +431,29 @@ NAT(N_getClipboard)
     return true;
 }
 NAT(N_share) { (void)self; (void)ret; const char *t = tl_jni_string(a[0].l); tl_log_line("javaapp: share %.80s", t ? t : ""); if (A.cfg.share && t) A.cfg.share(t); return true; }
+NAT(N_pickDocuments)
+{
+    (void)self; (void)ret;
+    const char *t = tl_jni_string(a[0].l);
+    tl_log_line("javaapp: file picker for %s%s", t ? t : "*/*", a[1].i ? " (several)" : "");
+    if (A.cfg.pick_documents) A.cfg.pick_documents(t ? t : "*/*", a[1].i != 0);
+    else tl_javaapp_documents_picked(NULL, 0);     /* no picker here (host tests): the user backed out */
+    return true;
+}
 NAT(N_setOrientation) { (void)self; (void)ret; if (A.cfg.set_orientation) A.cfg.set_orientation(a[0].i); return true; }
 NAT(N_nightMode) { (void)self; (void)a; jvalue v; v.j = A.cfg.night_mode ? 1 : 0; *ret = v; return true; }
+/* 24-hour time as the phone's region and Settings > General > Date & Time choose it: the locale's hour pattern ("j") has no am/pm */
+NAT(N_is24Hour)
+{
+    (void)self; (void)a;
+    bool h24 = true;
+    CFLocaleRef loc = CFLocaleCopyCurrent();
+    CFStringRef f = loc ? CFDateFormatterCreateDateFormatFromTemplate(NULL, CFSTR("j"), 0, loc) : NULL;
+    if (f) { h24 = CFStringFind(f, CFSTR("a"), 0).location == kCFNotFound; CFRelease(f); }
+    if (loc) CFRelease(loc);
+    jvalue v; v.j = h24; *ret = v;
+    return true;
+}
 NAT(N_insets)
 {
     (void)self; (void)a;
@@ -471,6 +501,7 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "splitPaths", "()[Ljava/lang/String;", N_splitPaths },
     { "nativeLooperPrepare", "()V", N_looperPrepare },
     { "nativeLooperPoll", "()Z", N_looperPoll },
+    { "sessionEnded", "()Z", N_sessionEnded },
     { "setAppClassLoader", "(Ljava/lang/ClassLoader;)V", N_setAppClassLoader },
     { "apkFileFd", "(ILjava/lang/String;)J", N_apkFileFd },
     { "apkFileLength", "(ILjava/lang/String;)J", N_apkFileLength },
@@ -480,9 +511,11 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "setClipboard", "(Ljava/lang/String;)V", N_setClipboard },
     { "getClipboard", "()Ljava/lang/String;", N_getClipboard },
     { "share", "(Ljava/lang/String;)V", N_share },
+    { "pickDocuments", "(Ljava/lang/String;Z)V", N_pickDocuments },
     { "setOrientation", "(I)V", N_setOrientation },
     { "insets", "()[I", N_insets },
     { "nightMode", "()Z", N_nightMode },
+    { "is24Hour", "()Z", N_is24Hour },
     { NULL, NULL, NULL },
 };
 
@@ -952,6 +985,16 @@ static void *gl_main(void *arg)
             makeCurrent(dpy, surf, surf, app);
             jvalue draw = tl_jni_call(A.gl_view, "huskBeginFrame", "()Z", NULL);
             if (tl_jni_pending()) log_pending("a queued GL event");
+            /* the view's surface changed size (laid out again: the app hid the bars, or turned): onSurfaceChanged again, as GLThread does */
+            jvalue rs = tl_jni_call(A.gl_view, "huskTakeResize", "()J", NULL);
+            if (tl_jni_pending()) log_pending("huskTakeResize");
+            if (rs.j) {
+                jvalue p3[3] = { L(gl10), I((int)(rs.j >> 32)), I((int)(rs.j & 0xffffffff)) };
+                tl_log_line("javaapp: the GL view is now %dx%d", (int)(rs.j >> 32), (int)(rs.j & 0xffffffff));
+                tl_jni_call(A.gl_renderer, "onSurfaceChanged", "(Ljavax/microedition/khronos/opengles/GL10;II)V", p3);
+                if (tl_jni_pending()) log_pending("onSurfaceChanged");
+                draw.z = true;
+            }
             /* a new frame of views needs the scene under it again: what was swapped is gone */
             if (draw.z || fresh || atomic_exchange(&A.render_requested, false)) {
                 tl_jni_call(A.gl_renderer, "onDrawFrame", "(Ljavax/microedition/khronos/opengles/GL10;)V", p1);
@@ -1085,9 +1128,20 @@ static void *app_main(void *arg)
     void tl_thread_altstack(void); tl_thread_altstack();
     (void)arg;
     pthread_setname_np("main");
-    jvalue a[2] = { L(dvm_new_string_utf8(A.activity)), L(A.application[0] ? dvm_new_string_utf8(A.application) : NULL) };
     jvalue r;
-    if (!tl_dvm_call_static("husk/AppRunner", "run", "(Ljava/lang/String;Ljava/lang/String;)V", a, &r)) {
+    bool ok = false;
+    if (tl_dvm_defines_class("husk/AppRunner")) {
+        jvalue a[2] = { L(dvm_new_string_utf8(A.activity)), L(A.application[0] ? dvm_new_string_utf8(A.application) : NULL) };
+        ok = tl_dvm_call_static("husk/AppRunner", "run", "(Ljava/lang/String;Ljava/lang/String;)V", a, &r);
+    } else if (tl_dvm_defines_class("android/app/ActivityThread")) {
+        tl_log_line("javaapp: AOSP ActivityThread on the boot path");
+        jobj *args = tl_jni_new_obj_array(tl_jni_class("java/lang/String"), 0);
+        jvalue a[1] = { L(args) };
+        ok = tl_dvm_call_static("android/app/ActivityThread", "main", "([Ljava/lang/String;)V", a, &r);
+    } else {
+        tl_log_line("javaapp: no AppRunner and no ActivityThread on the boot path");
+    }
+    if (!ok) {
         char buf[800];
         tl_log_line("javaapp: the app's main thread ended with %s", tl_dvm_describe_pending(buf, sizeof(buf)) ? buf : "?");
         log_pending_stack();
@@ -1108,38 +1162,76 @@ static void stub_lib(const char *name, uint64_t size, void *dir)
 
 bool tl_javaapp_start(const tl_javaapp_config *cfg)
 {
+    atomic_store(&A.ended, false);
+    atomic_store(&A.paused, false);
+    atomic_store(&A.frames, 0);
+    A.qn = 0; A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL; A.gl_started = false;
     /* stores into a library's executable view (data sharing a page with its code, as Unity's does) go through the writable one */
     { void tl_codewrite_enable(void); tl_codewrite_enable(); }
     A.cfg = *cfg;
     snprintf(A.apk, sizeof(A.apk), "%s", cfg->apk_path);
+    /* JIT-less mode: LuaJIT (LÖVE games) runs its interpreter, as the SDL driver already has it do */
+    if (getenv("TL_NO_XMEM")) { void tl_luajit_interpreter_only(void); tl_luajit_interpreter_only(); }
     /* an app whose manifest needs OpenGL ES 3.1 or 3.2 is told the driver has it (ANGLE over Metal stops at 3.0; the shim writes
        its 310/320 es shaders down), as it would otherwise refuse to start */
     { int tl_manifest_gles(const char *); void tl_egl_es3_claim(int); int gv = tl_manifest_gles(cfg->apk_path);
       if (gv >= 0x30001) { tl_egl_es3_claim(gv & 0xffff); tl_log_line("egl: the manifest asks for OpenGL ES 3.%d: the driver is described so", gv & 0xffff); } }
-    snprintf(A.data, sizeof(A.data), "%s", cfg->data_dir);
-    snprintf(A.ext, sizeof(A.ext), "%s/sdcard", cfg->data_dir);
+    /* the data folder as its canonical path: apps check where a file lands with getCanonicalPath() against getFilesDir() or
+       getExternalFilesDir() (Sims FreePlay's zip-slip guard refused all its game data), and on iOS the container is /var/...,
+       which is /private/var/... once resolved */
+    mkdir(cfg->data_dir, 0755);
+    /* ...unless that path has a space, which an Android data path never has: Qt splits its library list on them (a Mac volume
+       name has one) */
+    { char canon[PATH_MAX]; snprintf(A.data, sizeof(A.data), "%s", realpath(cfg->data_dir, canon) && !strchr(canon, ' ') ? canon : cfg->data_dir); }
+    snprintf(A.ext, sizeof(A.ext), "%s/sdcard", A.data);
     snprintf(A.fwres, sizeof(A.fwres), "%s", cfg->framework_res ? cfg->framework_res : "");
     for (int i = 0; i < 4; i++) A.insets[i] = cfg->insets[i];
     mkdir(A.data, 0755); mkdir(A.ext, 0755);
     if (!tl_javaapp_manifest(cfg->apk_path, A.pkg, sizeof(A.pkg), A.activity, sizeof(A.activity), A.application, sizeof(A.application))) {
-        tl_log_line("javaapp: the manifest names no launcher activity");
-        return false;
+        /* a feature split can declare the launcher (Chromium's: the "chrome" split has the Main alias) */
+        const char *tl_ld_queued_split(int i);
+        bool got = false;
+        for (int i = 0; !got && tl_ld_queued_split(i); i++) {
+            char spkg[260] = "";
+            got = tl_javaapp_manifest(tl_ld_queued_split(i), spkg, sizeof(spkg), A.activity, sizeof(A.activity), NULL, 0);
+            if (got && !A.pkg[0]) snprintf(A.pkg, sizeof(A.pkg), "%s", spkg);
+        }
+        if (!got) { tl_log_line("javaapp: the manifest names no launcher activity"); return false; }
     }
     if (cfg->package_name && cfg->package_name[0]) snprintf(A.pkg, sizeof(A.pkg), "%s", cfg->package_name);
+    husk_aosp_set_session(A.pkg, cfg->width, cfg->height);
+    if (cfg->activity_class) snprintf(A.activity, sizeof(A.activity), "%s", cfg->activity_class);
+    if (cfg->application_class) snprintf(A.application, sizeof(A.application), "%s", cfg->application_class);
     tl_log_line("javaapp: %s, launcher %s, application %s", A.pkg, A.activity, A.application[0] ? A.application : "(none)");
     tl_nwindow_configure(cfg->width, cfg->height, cfg->metal_layer);
     if (cfg->angle_egl && !tl_egl_init(cfg->angle_egl, cfg->angle_gles, cfg->frame_dir, cfg->frame_every)) return false;
-    { void tl_set_data_dir(const char *dir); tl_set_data_dir(cfg->data_dir); }
+    { void tl_set_data_dir(const char *dir); tl_set_data_dir(A.data); }
     /* the environment every Android process starts with (TrustedCertificateStore builds paths from ANDROID_DATA) */
     setenv("ANDROID_DATA", "/data", 0); setenv("ANDROID_ROOT", "/system", 0); setenv("ANDROID_STORAGE", "/storage", 0);
     setenv("EXTERNAL_STORAGE", "/sdcard", 0); setenv("ANDROID_ASSETS", "/system/app", 0); setenv("BOOTCLASSPATH", "", 0);
     if (!tl_ld_add_apk(cfg->apk_path)) return false;
     if (!tl_dvm_add_apk(cfg->apk_path)) return false;
+    if (cfg->extra_dex && !tl_dvm_add_apk(cfg->extra_dex)) { tl_log_line("javaapp: extra test DEX did not open"); return false; }
     { char lib[1100]; snprintf(lib, sizeof(lib), "%s/lib", A.data); mkdir(lib, 0755); tl_ld_apk_libs(stub_lib, lib); }
-    { pthread_attr_t rt; pthread_attr_init(&rt); pthread_attr_setstacksize(&rt, 64u << 20); pthread_create(&A.gl_thread, &rt, gl_main, NULL); }
+    { pthread_attr_t rt; pthread_attr_init(&rt); pthread_attr_setstacksize(&rt, 64u << 20); A.gl_thread_started = pthread_create(&A.gl_thread, &rt, gl_main, NULL) == 0; }
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 256u << 20);
-    pthread_t t;
-    return pthread_create(&t, &at, app_main, NULL) == 0;
+    A.app_started = pthread_create(&A.app_thread, &at, app_main, NULL) == 0;
+    return A.app_started;
+}
+
+void tl_javaapp_stop(void)
+{
+    atomic_store(&A.ended, true);
+    if (A.app_started) { pthread_join(A.app_thread, NULL); A.app_started = false; }
+    if (A.gl_thread_started) { pthread_join(A.gl_thread, NULL); A.gl_thread_started = false; }
+    A.gl_started = false;
+    A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL;
+    pthread_mutex_lock(&A.q_lock); A.qn = 0; pthread_mutex_unlock(&A.q_lock);
+    jvalue r;
+    if (tl_dvm_defines_class("husk/AppRunner")) tl_dvm_call_static("husk/AppRunner", "resetSession", "()V", NULL, &r);
+    atomic_store(&A.ended, false);
+    atomic_store(&A.paused, false);
+    atomic_store(&A.frames, 0);
 }
 
 void tl_javaapp_touch(int phase, int id, float x, float y)

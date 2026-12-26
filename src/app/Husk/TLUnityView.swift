@@ -3,9 +3,10 @@ import SwiftUI
 import UIKit
 import QuartzCore
 import AVFoundation
+import UniformTypeIdentifiers
 
-/// The engines the native runtime drives. Both draw into a CAMetalLayer through ANGLE, and both are one game per
-/// process: an engine cannot be unloaded once it has started.
+/// The engines the native runtime drives. Both draw into a CAMetalLayer through ANGLE. Starting a different APK
+/// stops the current session first.
 enum TLNativeEngine {
     case unity     // Subway Surfers and other Unity games: portrait, driven by UnityPlayer's own thread
     case cocos     // Geometry Dash and other cocos2d-x games: landscape, driven by a GL thread of our own
@@ -97,7 +98,10 @@ final class TLUnityUIView: UIView, UIKeyInput {
         stats.isUserInteractionEnabled = false
         stats.text = " "
         if engine == .unity { addSubview(stats) }
-        if engine == .cocos {
+        if engine == .unity {
+            TLUnityUIView.cocosView = self
+            TLUnityUIView.installUnityKeyboardHandler()
+        } else if engine == .cocos {
             TLUnityUIView.cocosView = self
             TLUnityUIView.installKeyboardHandler()
         } else if engine == .sdl {
@@ -138,13 +142,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
             husk_unity_set_paused(true)
         }
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                // The weak capture makes `self` a var, and this closure is
-                // @Sendable, so every closure nested inside it is too. An
-                // immutable alias is not a var capture. See the note on
-                // IOS14-EXPERIMENT.md for why this is an alias and not a
-                // `guard let self`.
-                let huskSelf = self
-            if huskSelf?.window != nil { husk_unity_set_paused(false) }
+            if self?.window != nil { husk_unity_set_paused(false) }
         }
     }
 
@@ -258,10 +256,15 @@ final class TLUnityUIView: UIView, UIKeyInput {
         let ca = Bundle.main.path(forResource: "cacert", ofType: "pem") ?? ""
         try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
         let layerPtr = Unmanaged.passUnretained(layer).toOpaque()
-        if husk_unity_state() != Int32(HUSK_UNITY_IDLE) {
-            // Already started this run: the engine cannot be loaded twice, so just show it again.
-            HuskLog.log("tl", "unity: already started; resuming")
-            if engine == .java { attachWebHost(fresh: false) }
+        let loaded = husk_native_loaded_apk().map { String(cString: $0) }
+        let st = husk_unity_state()
+        if st != Int32(HUSK_UNITY_IDLE) {
+            if loaded == apk, st == Int32(HUSK_UNITY_RUNNING) {
+                HuskLog.log("tl", "unity: already started; resuming")
+                if engine == .java { attachWebHost(fresh: false) }
+                return
+            }
+            HuskLog.log("tl", "native: \(loaded ?? "another app") is still loaded; close Husk to start \(apk)")
             return
         }
         // The game plays through the silent switch, like the guest's own audio, and mixes with other audio. Unity games too:
@@ -274,6 +277,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
         HuskLog.log("tl", "native: launching \(apk) at \(width)x\(height) (\(engine == .cocos ? "cocos2d-x" : engine == .minecraft ? "gameactivity" : engine == .sdl ? "sdl" : engine == .ue4 ? "ue4" : engine == .gta ? "gta" : engine == .godot ? "godot" : engine == .nativeactivity ? "nativeactivity" : engine == .flutter ? "flutter" : engine == .gamemaker ? "gamemaker" : engine == .java ? "java" : "unity"))")
         // Splits and the asset pack are part of the app, whatever its engine; the game's libraries and data may be in any of
         // them (a Google Play install keeps a Unity game's libraries in one split and its data in an asset pack).
+        JITLess.prepareLaunch()
         for extra in extraApks.prefix(15) { husk_native_add_package(extra) }
         // Android's shared storage, one folder for every game: a game that keeps its data in a folder of its own on /sdcard finds it
         // in Husk's "Shared Storage", which can be filled from Files or Finder.
@@ -282,6 +286,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
         if let sys = Bundle.main.resourcePath.map({ $0 + "/android-system" }), FileManager.default.fileExists(atPath: sys) {
             husk_native_set_system_files(sys + "/cacerts", sys)
         }
+        husk_native_set_extra_fonts(CJKFonts.directory.path)
         let started: Bool
         switch engine {
         case .sdl:
@@ -336,7 +341,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
 
     /// A game asks for the keyboard when its text field is tapped. The keyboard belongs to this view; what it types goes
     /// to the game, and a strip above the keyboard shows the text, because in landscape the keyboard covers the game's field.
-    override var canBecomeFirstResponder: Bool { engine == .cocos || engine == .sdl || engine == .minecraft || engine == .flutter || engine == .java }
+    override var canBecomeFirstResponder: Bool { engine == .cocos || engine == .sdl || engine == .minecraft || engine == .flutter || engine == .java || engine == .unity }
     var hasText: Bool { true }
     var autocorrectionType: UITextAutocorrectionType = .no
     var autocapitalizationType: UITextAutocapitalizationType = .none
@@ -373,9 +378,55 @@ final class TLUnityUIView: UIView, UIKeyInput {
         bar.addSubview(done)
         return bar
     }()
-    override var inputAccessoryView: UIView? { engine == .cocos || engine == .sdl || engine == .minecraft ? keyboardBar : nil }
+    override var inputAccessoryView: UIView? { engine == .cocos || engine == .sdl || engine == .minecraft || engine == .unity ? keyboardBar : nil }
+
+    /// The keyboard was opened from the screen's keyboard button, not by a field in the app: what is typed then is key presses for
+    /// apps that read keys themselves (an SDL game's menus, a terminal), where the engine has keys to send.
+    var openedByHand = false
+
+    /// Whether the screen's keyboard button can do anything for this engine.
+    var offersKeyboardButton: Bool { canBecomeFirstResponder }
+
+    /// The keyboard button: opens the keyboard when it is away (for an app that never asks for it), puts it away when it is up.
+    func toggleKeyboardByHand() {
+        if isFirstResponder { _ = resignFirstResponder(); return }
+        openedByHand = true
+        keyboardType = .default
+        isSecureTextEntry = false
+        returnKeyType = .default
+        setTyped("")
+        if !becomeFirstResponder() { openedByHand = false }
+    }
+
+    /// Android key codes for what the keyboard types (US layout), with whether shift goes with it.
+    private static func androidKey(_ ch: Character) -> (code: Int32, shift: Bool)? {
+        if let a = ch.asciiValue {
+            switch a {
+            case 97...122: return (29 + Int32(a - 97), false)          // a-z
+            case 65...90: return (29 + Int32(a - 65), true)           // A-Z
+            case 48...57: return (7 + Int32(a - 48), false)           // 0-9
+            default: break
+            }
+        }
+        let shifted: [Character: Int32] = ["!": 8, "@": 9, "#": 10, "$": 11, "%": 12, "^": 13, "&": 14, "*": 15, "(": 16, ")": 7,
+                                           "<": 55, ">": 56, "~": 68, "_": 69, "+": 70, "{": 71, "}": 72, "|": 73, ":": 74, "\"": 75, "?": 76]
+        let plain: [Character: Int32] = [",": 55, ".": 56, "\t": 61, " ": 62, "\n": 66, "`": 68, "-": 69, "=": 70, "[": 71, "]": 72,
+                                         "\\": 73, ";": 74, "'": 75, "/": 76]
+        if let c = plain[ch] { return (c, false) }
+        if let c = shifted[ch] { return (c, true) }
+        return nil
+    }
+    private func pressSDLKeys(_ text: String) {
+        for ch in text {
+            guard let k = Self.androidKey(ch) else { continue }
+            if k.shift { husk_sdl_key(59, 1) }                     // KEYCODE_SHIFT_LEFT
+            husk_sdl_key(k.code, 1); husk_sdl_key(k.code, 0)
+            if k.shift { husk_sdl_key(59, 0) }
+        }
+    }
 
     func insertText(_ text: String) {
+        if openedByHand, engine == .sdl { pressSDLKeys(text); return }
         if engine == .java {
             // The app's own text field shows what is typed; Return is the field's action (a new line in a multi-line one).
             if text == "\n" { husk_java_text_action() } else { husk_java_insert_text(text) }
@@ -386,27 +437,39 @@ final class TLUnityUIView: UIView, UIKeyInput {
             if text == "\n", !husk_flutter_text_multiline() { husk_flutter_text_action() } else { husk_flutter_insert_text(text) }
             return
         }
-        if text == "\n" { finishTyping(); return }
+        if text == "\n", !(engine == .unity && unityMultiline) { finishTyping(); return }
+        if engine == .unity {
+            // The game's field may refuse characters past its limit: the strip shows what the field holds.
+            husk_unity_insert_text(text)
+            var buf = [CChar](repeating: 0, count: 4096)
+            husk_unity_text(&buf, UInt(buf.count))
+            let field = String(cString: buf)
+            setTyped(isSecureTextEntry ? String(repeating: "•", count: field.count) : field)
+            return
+        }
         typed += text
         typedLabel.text = typed
         if engine == .sdl { husk_sdl_commit_text(text) } else if engine == .minecraft { husk_ga_insert_text(text) } else { husk_cocos_insert_text(text) }
     }
 
     func deleteBackward() {
+        if openedByHand, engine == .sdl { husk_sdl_key(67, 1); husk_sdl_key(67, 0); return }   // KEYCODE_DEL
         if engine == .java { husk_java_delete_backward(); return }
         if engine == .flutter { husk_flutter_delete_backward(); return }
+        if engine == .unity { husk_unity_delete_backward() }
         if !typed.isEmpty { typed.removeLast() }
         typedLabel.text = typed
         if engine == .sdl { husk_sdl_key(67, 1); husk_sdl_key(67, 0) }   // KEYCODE_DEL
         else if engine == .minecraft { husk_ga_delete_backward() }
-        else { husk_cocos_delete_backward() }
+        else if engine != .unity { husk_cocos_delete_backward() }
     }
 
     private func setTyped(_ text: String) { typed = text; typedLabel.text = text }
 
     /// Return, or the Done button: what Android's "done" action does -- the game gets a newline, and the keyboard goes.
     private func finishTyping() {
-        if engine == .sdl { husk_sdl_key(66, 1); husk_sdl_key(66, 0) }   // KEYCODE_ENTER
+        if engine == .unity { husk_unity_finish_text(1) }   // the dialog's OK: the field keeps the text, and the game hears it is done
+        else if engine == .sdl { husk_sdl_key(66, 1); husk_sdl_key(66, 0) }   // KEYCODE_ENTER
         else if engine == .minecraft { husk_ga_editor_action() }        // the field's own action: send the chat, name the world
         else { husk_cocos_insert_text("\n") }
         resignFirstResponder()
@@ -427,7 +490,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
                     view.isSecureTextEntry = kind & 0x20 != 0
                     view.returnKeyType = kind & 0x10 != 0 ? .default : .done
                     view.autocapitalizationType = kind & 0xF == 0 && kind & 0x20 == 0 ? .sentences : .none
-                    if view.isFirstResponder { view.reloadInputViews() } else { view.becomeFirstResponder() }
+                    view.openedByHand = false; if view.isFirstResponder { view.reloadInputViews() } else { view.becomeFirstResponder() }
                 } else {
                     view.resignFirstResponder()
                 }
@@ -464,7 +527,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
                 let caps = inputType & 0x7000
                 view.autocapitalizationType = cls != 1 || view.isSecureTextEntry ? .none : caps & 0x1000 != 0 ? .allCharacters : caps & 0x2000 != 0 ? .words : caps & 0x4000 != 0 ? .sentences : .none
                 view.autocorrectionType = cls == 1 && inputType & 0x8000 != 0 ? .yes : .no
-                if view.isFirstResponder { view.reloadInputViews() } else { view.becomeFirstResponder() }
+                view.openedByHand = false; if view.isFirstResponder { view.reloadInputViews() } else { view.becomeFirstResponder() }
             }
         }, { text in
             guard let text else { return }
@@ -477,21 +540,67 @@ final class TLUnityUIView: UIView, UIKeyInput {
             guard let text else { return }
             let s = String(cString: text)
             DispatchQueue.main.async {
-                guard let view = TLUnityUIView.cocosView, let root = view.window?.rootViewController else { return }
-                var top = root
-                while let p = top.presentedViewController { top = p }
+                guard let view = TLUnityUIView.cocosView else { return }
                 let sheet = UIActivityViewController(activityItems: [s], applicationActivities: nil)
                 sheet.popoverPresentationController?.sourceView = view
                 sheet.popoverPresentationController?.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
-                top.present(sheet, animated: true)
+                HuskTop.present(sheet)
             }
         }, { orientation in
             HuskLog.log("tl", "java: the app asks for orientation \(orientation)")
         })
+        husk_java_set_document_picker { mimeTypes, multiple in
+            let types = TLUnityUIView.contentTypes(mimeTypes.map { String(cString: $0) } ?? "*/*")
+            DispatchQueue.main.async {
+                HuskFilePicker.present(types: types, multiple: multiple != 0, asCopy: true, onPick: { urls in
+                    // copies in a folder of their own: the app reads them by path, long after the picker's access ends
+                    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("picked/\(UUID().uuidString)", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    var paths: [String] = []
+                    for url in urls {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        let dest = dir.appendingPathComponent(url.lastPathComponent)
+                        do { try FileManager.default.copyItem(at: url, to: dest); paths.append(dest.path) }
+                        catch { HuskLog.log("tl", "java: could not copy the picked \(url.lastPathComponent): \(error.localizedDescription)") }
+                    }
+                    TLUnityUIView.answerDocumentPicker(paths)
+                }, onCancel: { TLUnityUIView.answerDocumentPicker([]) })
+            }
+        }
+    }
+
+    /// The picker's answer to the Java app (no paths: it was cancelled).
+    private static func answerDocumentPicker(_ paths: [String]) {
+        let c = paths.map { strdup($0) }
+        defer { c.forEach { free($0) } }
+        var ptrs = c.map { UnsafePointer<CChar>($0) }
+        ptrs.withUnsafeMutableBufferPointer { husk_java_documents_picked($0.baseAddress, Int32(paths.count)) }
+    }
+
+    /// The document types for an intent's MIME types ("image/*,application/pdf"); anything unknown opens the picker to all files.
+    private static func contentTypes(_ mimeTypes: String) -> [UTType] {
+        var types: [UTType] = []
+        for m in mimeTypes.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }) {
+            switch m {
+            case "*/*", "": return [.item]
+            case "image/*": types.append(.image)
+            case "video/*": types.append(.movie)
+            case "audio/*": types.append(.audio)
+            case "text/*": types.append(.text)
+            case "application/*": types.append(.data)
+            default:
+                guard let t = UTType(mimeType: m) else { return [.item] }
+                types.append(t)
+            }
+        }
+        return types.isEmpty ? [.item] : types
     }
 
     /// A Flutter app closed itself (back on its first screen): whatever shows it closes.
     static let appClosedItself = Notification.Name("husk.tl.appClosedItself")
+    /// The current translation-layer session was stopped so another app can start.
+    static let huskStopPlaying = Notification.Name("husk.stopPlaying")
 
     /// The game's own requests, from its GL thread: 0 toggles, 1 shows, 2 hides.
     static func installKeyboardHandler() {
@@ -527,6 +636,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
                     var buf = [CChar](repeating: 0, count: 16384)
                     husk_ga_text(&buf, UInt(buf.count))
                     view.setTyped(String(cString: buf))
+                    view.openedByHand = false
                     view.becomeFirstResponder()
                 } else {
                     view.resignFirstResponder()
@@ -535,12 +645,55 @@ final class TLUnityUIView: UIView, UIKeyInput {
         }
     }
 
+    /// Whether the Unity field that asked for the keyboard takes new lines (Return types one instead of finishing).
+    private var unityMultiline = false
+
+    /// A Unity game's requests (TouchScreenKeyboard.Open from an InputField, on its own thread): 1 shows the keyboard, 2 hides it.
+    static func installUnityKeyboardHandler() {
+        husk_unity_set_keyboard_handler { action, kind in
+            DispatchQueue.main.async {
+                guard let view = TLUnityUIView.cocosView, view.engine == .unity else { return }
+                if action == 1 {
+                    // TouchScreenKeyboardType
+                    switch kind & 0xFF {
+                    case 2: view.keyboardType = .numbersAndPunctuation
+                    case 3: view.keyboardType = .URL
+                    case 4: view.keyboardType = .numberPad
+                    case 5: view.keyboardType = .phonePad
+                    case 6: view.keyboardType = .namePhonePad
+                    case 7: view.keyboardType = .emailAddress
+                    case 8: view.keyboardType = .twitter
+                    case 9: view.keyboardType = .webSearch
+                    case 10: view.keyboardType = .decimalPad
+                    case 1: view.keyboardType = .asciiCapable
+                    default: view.keyboardType = .default
+                    }
+                    view.isSecureTextEntry = kind & 0x100 != 0
+                    view.unityMultiline = kind & 0x200 != 0
+                    var buf = [CChar](repeating: 0, count: 4096)
+                    husk_unity_text(&buf, UInt(buf.count))
+                    view.setTyped(view.isSecureTextEntry ? "" : String(cString: buf))
+                    view.openedByHand = false; if view.isFirstResponder { view.reloadInputViews() } else { view.becomeFirstResponder() }
+                } else {
+                    view.resignFirstResponder()
+                }
+            }
+        }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        openedByHand = false
+        // Put away without Done (the game hid it, or the view went): the field is dismissed, as the dialog's back button does.
+        if engine == .unity { husk_unity_finish_text(0) }
+        return super.resignFirstResponder()
+    }
+
     /// An SDL game's requests (SDL_StartTextInput / SDL_StopTextInput, from its main thread): 1 shows the keyboard, 2 hides it.
     static func installSDLKeyboardHandler() {
         husk_sdl_set_keyboard_handler { action in
             DispatchQueue.main.async {
                 guard let view = TLUnityUIView.cocosView else { return }
-                if action == 1 { view.setTyped(""); view.becomeFirstResponder() } else { view.resignFirstResponder() }
+                if action == 1 { view.openedByHand = false; view.setTyped(""); view.becomeFirstResponder() } else { view.resignFirstResponder() }
             }
         }
     }
@@ -622,13 +775,7 @@ final class TLUnityModel: ObservableObject {
     func start() {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                // The weak capture makes `self` a var, and this closure is
-                // @Sendable, so every closure nested inside it is too. An
-                // immutable alias is not a var capture. See the note on
-                // IOS14-EXPERIMENT.md for why this is an alias and not a
-                // `guard let self`.
-                let huskSelf = self
-            Task { @MainActor in huskSelf?.poll() }
+            Task { @MainActor in self?.poll() }
         }
     }
 
@@ -678,7 +825,7 @@ final class TLUnityModel: ObservableObject {
 /// status, the frames per second and the time a frame takes -- and, with developer info on, the log beside the game.
 struct TLCocosAttemptView: View {
     let app: TLApp
-    @Environment(\.presentationMode) private var huskPM
+    @Environment(\.dismiss) private var dismiss
     @StateObject private var model = TLUnityModel()
     /// Why the app stopped, when its log says: shown over the screen
     @State private var stoppedWhy: AppDiagnosis?
@@ -690,8 +837,7 @@ struct TLCocosAttemptView: View {
     /// Where the player has put the pad's controls in this game, and whether they are moving them now.
     @State private var padLayout = PadLayout()
     @State private var editingPad = false
-    // Never set in init and never given a default, in the original too.
-    @State private var padSelected: String? = nil
+    @State private var padSelected: String?
     /// This game's own settings (TLAppSettings), read once as the screen opens.
     @State private var settings: TLAppSettings
     /// Nothing over the picture. Starts as the game's "Hide the interface" setting says, and three fingers tapped together flip it.
@@ -720,12 +866,6 @@ struct TLCocosAttemptView: View {
     /// A game that has no touch controls of its own, found once it is running.
     private var wantsController: Bool { model.state == Int32(HUSK_UNITY_RUNNING) && husk_native_wants_controller() }
 
-    /// Another game is already loaded in this session, and an engine cannot be loaded twice.
-    private var blockedBy: String? {
-        guard let loaded = husk_native_loaded_apk().map({ String(cString: $0) }), loaded != app.apks.first else { return nil }
-        return (loaded as NSString).lastPathComponent
-    }
-
     private func toggleInterface() {
         withAnimation(.easeInOut(duration: 0.15)) { uiHidden.toggle() }
         if uiHidden { showHint() }
@@ -740,30 +880,20 @@ struct TLCocosAttemptView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             Group {
-                if let other = blockedBy {
-                    VStack(spacing: 8) {
-                        Text("Another game is already loaded")
-                            .font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
-                        Text("\(other) was started in this session, and a game cannot be unloaded once it has started. Close Husk completely and open it again to run \(app.label).")
-                            .font(.system(size: 13)).foregroundColor(.white.opacity(0.7))
-                            .multilineTextAlignment(.center).frame(maxWidth: 460)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let apk = app.apks.first {
+                if let apk = app.apks.first {
                     // The game always has the whole screen: it is told its size once, as it starts, so nothing may take space from it.
                     // The bar and the log are drawn over it instead, and hiding them shows everything underneath.
                     TLUnityScreen(apk: apk, extraApks: Array(app.apks.dropFirst()), dataDir: dataDir, engine: engine, portrait: portrait,
                                   scale: settings.resolution.scale, onStats: { stats = $0 }, onThreeFingerTap: { toggleInterface() })
                         .background(Color.black)
-                    .huskOverlay {
+                    .overlay {
                         // A game whose menus answer only a controller: with none paired, one on the glass. Hiding the bar leaves
                         // it in place; only Hide pad takes it away.
                         if padOffered, settings.padShown, model.state == Int32(HUSK_UNITY_RUNNING) {
                             VirtualPadView(pad: virtualPad, opacity: settings.padOpacity, haptics: settings.haptics,
                                            layout: padLayout, editing: editingPad, selected: $padSelected,
                                            onChange: { padLayout = $0; padLayout.save(app.id) })
-                                // overlay's default alignment is already .center.
-                                .huskOverlay { if editingPad { padEditor } }
+                                .overlay(alignment: .center) { if editingPad { padEditor } }
                         }
                     }
                     .ignoresSafeArea()
@@ -788,9 +918,9 @@ struct TLCocosAttemptView: View {
                     Spacer()
                     Text("Tap with three fingers to show the interface")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.white)
+                        .foregroundStyle(.white)
                         .padding(.horizontal, 14).padding(.vertical, 8)
-                        .huskBackground(.black.opacity(0.65), in: Capsule())
+                        .background(.black.opacity(0.65), in: Capsule())
                         .padding(.bottom, 26)
                 }
                 .allowsHitTesting(false)
@@ -798,7 +928,9 @@ struct TLCocosAttemptView: View {
             }
         }
         .statusBarHidden(true)
+        .huskHideSystemOverlays()
         // Swipes near the edges are the game's.
+        .huskDefersSystemGestures(on: .all)
         .onAppear {
             HuskOrientation.set(portrait ? .portrait : .landscape)
             UIApplication.shared.isIdleTimerDisabled = settings.keepAwake
@@ -823,91 +955,97 @@ struct TLCocosAttemptView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             HuskOrientation.set(HuskOrientation.standard)
         }
-        .onReceive(NotificationCenter.default.publisher(for: TLUnityUIView.appClosedItself)) { _ in huskPM.wrappedValue.dismiss() }
-        .huskOverlay { if let d = stoppedWhy { AppStoppedOverlay(app: app, diagnosis: d) { huskPM.wrappedValue.dismiss() } } }
+        .onReceive(NotificationCenter.default.publisher(for: TLUnityUIView.appClosedItself)) { _ in dismiss() }
+        .overlay { if let d = stoppedWhy { AppStoppedOverlay(app: app, diagnosis: d) { dismiss() } } }
     }
 
     /// While the pad is being edited: what to do with the control picked, in a small panel in the middle of the screen.
     private var padEditor: some View {
         VStack(spacing: 10) {
             if let id = padSelected {
-                Text(PadLayout.name(id)).font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+                Text(PadLayout.name(id)).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                 HStack(spacing: 10) {
-                    Image(systemName: "minus.magnifyingglass").foregroundColor(.white.opacity(0.7))
+                    Image(systemName: "minus.magnifyingglass").foregroundStyle(.white.opacity(0.7))
                     Slider(value: Binding(get: { Double(padLayout[id].scale) },
                                           set: { padLayout[id].scale = CGFloat($0) }),
                            in: 0.6...1.8, onEditingChanged: { if !$0 { padLayout.save(app.id) } })
                         .frame(width: 180)
-                    Image(systemName: "plus.magnifyingglass").foregroundColor(.white.opacity(0.7))
+                    Image(systemName: "plus.magnifyingglass").foregroundStyle(.white.opacity(0.7))
                 }
                 HStack(spacing: 10) {
                     Button(padLayout[id].hidden ? "Show" : "Hide") { padLayout[id].hidden.toggle(); padLayout.save(app.id) }
                     Button("Reset") { padLayout[id] = PadLayout.Adjust(); padLayout.save(app.id) }
                 }
-                .huskBordered().accentColor(.white)
+                .buttonStyle(.bordered).tint(.white)
             } else {
                 Text("Drag a control to move it, or tap one to resize or hide it.")
-                    .font(.system(size: 13, weight: .medium)).foregroundColor(.white)
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
                     .multilineTextAlignment(.center).frame(maxWidth: 260)
             }
             HStack(spacing: 10) {
-Button("Reset All") { padLayout = PadLayout(); padSelected = nil; padLayout.save(app.id) }
-                .foregroundColor(Color.red)
-                Button("Done") { editingPad = false; padSelected = nil }.huskBorderedProminent()
+                Button("Reset All", role: .destructive) { padLayout = PadLayout(); padSelected = nil; padLayout.save(app.id) }
+                Button("Done") { editingPad = false; padSelected = nil }.buttonStyle(.borderedProminent)
             }
-            .huskBordered()
+            .buttonStyle(.bordered)
         }
         .padding(16)
-        .huskBackground(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16))
+        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16))
         .font(.system(size: 13, weight: .semibold))
     }
 
     private var bar: some View {
         HStack(spacing: 12) {
-            Button { huskPM.wrappedValue.dismiss() } label: {
+            Button { dismiss() } label: {
                 Label("Close", systemImage: "xmark").font(.system(size: 13, weight: .semibold))
             }
-            .accentColor(.white)
+            .tint(.white)
             if engine == .flutter {
                 Button { husk_flutter_back() } label: {
                     Label("Back", systemImage: "chevron.backward").font(.system(size: 13, weight: .semibold))
                 }
-                .accentColor(.white)
+                .tint(.white)
             }
             Circle().fill(model.statusColor).frame(width: 7, height: 7)
             Text(model.state == Int32(HUSK_UNITY_RUNNING) ? app.label : model.statusText)
-                .font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.85)).lineLimit(1)
+                .font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
             Spacer()
             if !pads.names.isEmpty {
                 Label(pads.names.count == 1 ? pads.names[0] : "\(pads.names.count) controllers", systemImage: "gamecontroller.fill")
-                    .font(.system(size: 11, weight: .medium)).foregroundColor(.white.opacity(0.7)).lineLimit(1)
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
             }
             if padOffered {
                 Button { settings.padShown.toggle(); settings.save(app.id); if !settings.padShown { editingPad = false } } label: {
                     Label(settings.padShown ? "Hide pad" : "Pad", systemImage: "gamecontroller").font(.system(size: 12, weight: .semibold))
                 }
-                .accentColor(.white)
+                .tint(.white)
                 if settings.padShown {
                     Button { padSelected = nil; editingPad.toggle() } label: {
                         Label(editingPad ? "Done" : "Edit pad", systemImage: "slider.horizontal.below.square.and.square.filled")
                             .font(.system(size: 12, weight: .semibold))
                     }
-                    .accentColor(editingPad ? .yellow : .white)
+                    .tint(editingPad ? .yellow : .white)
                 }
+            }
+            if TLUnityUIView.cocosView?.offersKeyboardButton == true, model.state == Int32(HUSK_UNITY_RUNNING) {
+                Button { TLUnityUIView.cocosView?.toggleKeyboardByHand() } label: {
+                    Label("Keyboard", systemImage: "keyboard").font(.system(size: 12, weight: .semibold))
+                }
+                .tint(.white)
+                .accessibilityHint("Shows or hides the keyboard for the app")
             }
             if settings.showStats, model.state == Int32(HUSK_UNITY_RUNNING) {
-                Text(stats).font(.technical(11)).foregroundColor(.white.opacity(0.7)).lineLimit(1)
+                Text(stats).font(.technical(11)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
             }
             if devInfo {
-                Button { withAnimation(.huskSnappy(duration: 0.25)) { showLog.toggle() } } label: {
+                Button { withAnimation(.snappy(duration: 0.25)) { showLog.toggle() } } label: {
                     Text(showLog ? "Hide log" : "Log").font(.system(size: 12, weight: .semibold))
                 }
-                .accentColor(.white)
+                .tint(.white)
             }
             Button { toggleInterface() } label: {
                 Label("Hide", systemImage: "eye.slash").font(.system(size: 12, weight: .semibold))
             }
-            .accentColor(.white)
+            .tint(.white)
         }
         .padding(.horizontal, 14)
         .frame(height: 30)
@@ -917,7 +1055,7 @@ Button("Reset All") { padLayout = PadLayout(); padSelected = nil; padLayout.save
     private var logPanel: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("ATTEMPT LOG").font(.technical(10, weight: .bold)).foregroundColor(Theme.textDim)
+                Text("ATTEMPT LOG").font(.technical(10, weight: .bold)).foregroundStyle(Theme.textDim)
                 Spacer()
                 Button { UIPasteboard.general.string = model.logText } label: {
                     Label("Copy", systemImage: "doc.on.doc").font(.system(size: 11))
@@ -928,12 +1066,13 @@ Button("Reset All") { padLayout = PadLayout(); padSelected = nil; padLayout.save
                 ScrollView {
                     Text(model.logText.isEmpty ? "Starting…" : model.logText)
                         .font(.technical(10))
-                        .foregroundColor(Theme.text)
+                        .foregroundStyle(Theme.text)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(8)
+                        .textSelection(.enabled)
                         .id("bottom")
                 }
-                .onChange(of: model.logText) { _ in proxy.scrollTo("bottom") }
+                .onChange(of: model.logText) { _ in proxy.scrollTo("bottom", anchor: .bottom) }
             }
         }
         .background(Theme.bg.opacity(0.85))

@@ -11,9 +11,11 @@ struct StoreView: View {
     @State private var debouncedSearchText = ""
     @State private var showSignIn = false
     @State private var selectedApp: PlayAPI.PlayApp?
+    @State private var shelf: StoreShelf = .featured
+    @State private var opening: String?
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             Group {
                 if !manager.isSignedIn {
                     signedOutState
@@ -24,30 +26,34 @@ struct StoreView: View {
                     storeContent
                 }
             }
-            // .searchable is iOS 15; see DiscoverTab for why this goes above
-            // the navigation modifiers rather than below them.
-            .huskSearchBar(text: $searchText, prompt: "Search Google Play")
-            .background(Theme.backdrop)
+            .background(Console.page.ignoresSafeArea())
             .navigationTitle("Store")
             .navigationBarTitleDisplayMode(.large)
+            .searchable(text: $searchText, prompt: "Search Google Play")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if !manager.downloadProgress.isEmpty {
+                        Button { Router.shared.showDownloads = true } label: {
+                            Label("\(manager.downloadProgress.count) Downloading", systemImage: "arrow.down.circle")
+                                .labelStyle(.titleAndIcon)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
                     if manager.isSignedIn {
                         Menu {
                             if let s = manager.session {
                                 Text(s.isAnonymous ? "Guest Account (Aurora)" : s.email)
                                     .font(.caption)
                                 if s.isAnonymous {
-                                    Text(s.email).font(.caption2).foregroundColor(.secondary)
+                                    Text(s.email).font(.caption2).foregroundStyle(.secondary)
                                 }
                                 Divider()
                             }
-Button(action: {
+                            Button(role: .destructive) {
                                 manager.signOut()
-                            }) {
+                            } label: {
                                 Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
                             }
-                                .foregroundColor(Color.red)
                         } label: {
                             Image(systemName: manager.session?.isAnonymous == true ? "person.badge.shield.checkmark" : "person.crop.circle")
                                 .font(.system(size: 18))
@@ -74,33 +80,31 @@ Button(action: {
             .sheet(isPresented: $showSignIn) {
                 GoogleSignInSheet()
             }
+            .onReceive(Router.shared.$storePackage) { pkg in
+                guard let pkg else { return }
+                Router.shared.storePackage = nil
+                open(pkg)
+            }
             .sheet(item: $selectedApp) { app in
                 PlayAppDetailSheet(app: app)
             }
-            // .task(id:) is iOS 15. The debounce is kept, but Task.sleep's
-            // cancellation no longer discards the trailing keystrokes -- the
-            // sleep has to finish first, so a fast typist waits it out.
-            .onAppear { runSearch() }
-            .onChange(of: searchText) { _ in runSearch() }
-            .huskDialog(title: "Error", message: manager.errorMessage ?? "",
-                        isPresented: Binding(
-                            get: { manager.errorMessage != nil },
-                            set: { if !$0 { manager.errorMessage = nil } }
-                        ),
-                        dismiss: "OK") { manager.errorMessage = nil }
-        }
-    }
-
-    /// The debounced search `.task(id:)` used to run, called explicitly now.
-    private func runSearch() {
-        Task {
-            do {
-                try await Task.sleep(nanoseconds: 350_000_000)
-                debouncedSearchText = searchText
-                if !searchText.isEmpty {
-                    await manager.search(query: searchText)
-                }
-            } catch {}
+            .task(id: searchText) {
+                do {
+                    try await Task.sleep(nanoseconds: 350_000_000)
+                    debouncedSearchText = searchText
+                    if !searchText.isEmpty {
+                        await manager.search(query: searchText)
+                    }
+                } catch {}
+            }
+            .alert("Error", isPresented: Binding(
+                get: { manager.errorMessage != nil },
+                set: { if !$0 { manager.errorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { manager.errorMessage = nil }
+            } message: {
+                Text(manager.errorMessage ?? "")
+            }
         }
     }
 
@@ -112,16 +116,16 @@ Button(action: {
 
             Image(systemName: "cart.fill")
                 .font(.system(size: 64))
-                .foregroundColor(Color.accentColor)
+                .foregroundStyle(Color.accentColor)
 
             VStack(spacing: 8) {
                 Text("Google Play Store")
                     .font(.title2.weight(.bold))
-                    .foregroundColor(Theme.text)
+                    .foregroundStyle(Theme.text)
 
                 Text("Browse and download apps using an anonymous Aurora guest account, or sign in with your Google account.")
                     .font(.subheadline)
-                    .foregroundColor(Theme.textDim)
+                    .foregroundStyle(Theme.textDim)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
             }
@@ -131,7 +135,7 @@ Button(action: {
                     ProgressView()
                     Text(manager.statusMessage ?? "Signing in…")
                         .font(.footnote)
-                        .foregroundColor(Theme.textDim)
+                        .foregroundStyle(Theme.textDim)
                 }
                 .padding(.top, 12)
             } else {
@@ -150,7 +154,8 @@ Button(action: {
                         .frame(maxWidth: 240)
                         .padding(.vertical, 12)
                     }
-                    .huskBorderedProminent()
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
 
                     // Google Account Button
                     Button {
@@ -164,7 +169,8 @@ Button(action: {
                         .frame(maxWidth: 240)
                         .padding(.vertical, 10)
                     }
-                    .huskBordered()
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
                 }
                 .padding(.top, 8)
             }
@@ -176,8 +182,143 @@ Button(action: {
 
     // MARK: - Store Content
 
+    @ViewBuilder
     private var storeContent: some View {
-        List {
+        if debouncedSearchText.isEmpty { discover } else { searchList }
+    }
+
+    // MARK: - Discover (the Store's front page)
+
+    private var games: [PlayAPI.PlayApp] { manager.featuredApps.filter { !PlayAPI.featuredAppPackages.contains($0.id) } }
+    private var apps: [PlayAPI.PlayApp] { manager.featuredApps.filter { PlayAPI.featuredAppPackages.contains($0.id) } }
+
+    /// What runs best on Husk, from the compatibility list: the most reported among those that work, with an icon.
+    private var trending: [CompatibilityStore.Entry] {
+        compat.entries.values
+            .filter { $0.status == .works && $0.icon != nil && !manager.featuredApps.map(\.id).contains($0.package) }
+            .sorted { $0.community.reports > $1.community.reports }
+            .prefix(12).map { $0 }
+    }
+
+    private var discover: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack(spacing: 8) {
+                    ForEach(StoreShelf.allCases) { s in
+                        ConsoleChip(title: s.title, selected: shelf == s) { withAnimation(.easeOut(duration: 0.18)) { shelf = s } }
+                    }
+                    Spacer(minLength: 0)
+                }
+                let list = shelf == .apps ? apps : shelf == .games ? games : manager.featuredApps
+                if let lead = list.first { banner(lead) }
+                if shelf != .apps, !games.isEmpty {
+                    row(shelf == .games ? "Games" : "Popular Games", games.dropFirst(shelf == .featured ? 1 : 1).map { $0 })
+                }
+                if shelf != .games, !apps.isEmpty { row("Apps", shelf == .apps ? Array(apps.dropFirst()) : apps) }
+                if shelf != .apps, !trending.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Trending Now").font(.system(size: 20, weight: .bold)).foregroundStyle(Console.text)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: 14) {
+                                ForEach(trending, id: \.package) { e in
+                                    Button { open(e.package) } label: {
+                                        tile(title: e.name, icon: e.icon.flatMap { URL(string: $0, relativeTo: CompatibilityStore.site) },
+                                             status: e.status, busy: opening == e.package)
+                                    }
+                                    .buttonStyle(CardButtonStyle())
+                                }
+                            }
+                        }
+                    }
+                }
+                if manager.featuredApps.isEmpty {
+                    Text("No featured apps right now. Search Google Play above.")
+                        .font(.subheadline).foregroundStyle(Console.textDim)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 24)
+        }
+        .background(Console.page.ignoresSafeArea())
+        .refreshable { await manager.loadBrowseApps() }
+    }
+
+    /// The first app of the shelf, big: its own screenshot behind "Discover new worlds."
+    private func banner(_ app: PlayAPI.PlayApp) -> some View {
+        Button { selectedApp = app } label: {
+            ZStack(alignment: .bottomLeading) {
+                Console.card
+                AsyncImage(url: URL(string: app.feature ?? app.screenshotURLs.first ?? app.iconURL ?? "")) { phase in
+                    if let image = phase.image { image.resizable().scaledToFill() } else { Console.card }
+                }
+                LinearGradient(colors: [.black.opacity(0.75), .clear], startPoint: .leading, endPoint: .trailing)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(shelf == .apps ? "Apps for\nevery day." : "Discover\nnew worlds.")
+                        .font(.system(size: 28, weight: .bold)).foregroundStyle(.white)
+                        .multilineTextAlignment(.leading)
+                    Text("\(app.title) and more, running on your iPhone with Husk.")
+                        .font(.system(size: 13)).foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(2).multilineTextAlignment(.leading)
+                }
+                .padding(18)
+            }
+            .frame(height: 180)
+            .frame(maxWidth: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Console.outline, lineWidth: 0.5))
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+        .buttonStyle(CardButtonStyle())
+    }
+
+    private func row(_ title: String, _ list: [PlayAPI.PlayApp]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.system(size: 20, weight: .bold)).foregroundStyle(Console.text)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(list) { app in
+                        Button { selectedApp = app } label: {
+                            tile(title: app.title, icon: URL(string: app.iconURL ?? ""), status: compat.entry(app.id)?.status, busy: false)
+                        }
+                        .buttonStyle(CardButtonStyle())
+                    }
+                }
+            }
+        }
+    }
+
+    private func tile(title: String, icon: URL?, status: CompatibilityStore.Status?, busy: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AsyncImage(url: icon) { phase in
+                if let image = phase.image { image.resizable().scaledToFill() } else { Console.raised }
+            }
+            .frame(width: 104, height: 104)
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay { if busy { ProgressView().tint(.white) } }
+            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Console.text).lineLimit(1)
+            HStack(spacing: 4) {
+                Circle().fill(status?.color ?? Console.textDim).frame(width: 6, height: 6)
+                Text("Android").font(.system(size: 11)).foregroundStyle(Console.textDim)
+            }
+        }
+        .frame(width: 104, alignment: .leading)
+    }
+
+    /// An app from the compatibility list: its Play page, fetched first.
+    private func open(_ package: String) {
+        guard opening == nil, let s = manager.session else { return }
+        opening = package
+        Task {
+            let app = try? await PlayAPI.details(packageName: package, session: s)
+            opening = nil
+            if let app { selectedApp = app } else { manager.errorMessage = "Google Play has no page for \(package) here." }
+        }
+    }
+
+    // MARK: - Search results
+
+    private var searchList: some View {
+        HuskPageList {
             if !debouncedSearchText.isEmpty {
                 Section {
                     if manager.isSearching {
@@ -190,7 +331,7 @@ Button(action: {
                     } else if manager.searchResults.isEmpty {
                         Text("No apps found for \"\(debouncedSearchText)\".")
                             .font(.subheadline)
-                            .foregroundColor(Theme.textDim)
+                            .foregroundStyle(Theme.textDim)
                             .padding(.vertical, 8)
                     } else {
                         ForEach(manager.searchResults) { app in
@@ -213,14 +354,19 @@ Button(action: {
                     Section {
                         Text("No featured apps available. Try searching above.")
                             .font(.subheadline)
-                            .foregroundColor(Theme.textDim)
+                            .foregroundStyle(Theme.textDim)
                     }
                 }
             }
         }
         .listStyle(.insetGrouped)
-        // .refreshable is iOS 15 and there is nothing to replace it with; the
-        // list loads through runSearch() above instead.
+        .refreshable {
+            if debouncedSearchText.isEmpty {
+                await manager.loadBrowseApps()
+            } else {
+                await manager.search(query: debouncedSearchText)
+            }
+        }
     }
 
     // MARK: - App Row
@@ -232,15 +378,15 @@ Button(action: {
             } label: {
                 HStack(spacing: 14) {
                     // App Icon
-                    HuskAsyncImage(url: URL(string: app.iconURL ?? "")) { phase in
+                    AsyncImage(url: URL(string: app.iconURL ?? "")) { phase in
                         if let image = phase.image {
                             image.resizable().aspectRatio(contentMode: .fit)
                         } else if phase.error != nil {
                             Image(systemName: "app.fill")
                                 .font(.title)
-                                .foregroundColor(Color.accentColor.opacity(0.8))
+                                .foregroundStyle(Color.accentColor.opacity(0.8))
                         } else {
-                            Color(.tertiarySystemFill)
+                            Color(uiColor: .tertiarySystemFill)
                         }
                     }
                     .frame(width: 52, height: 52)
@@ -249,25 +395,29 @@ Button(action: {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(app.title)
                             .font(.body.weight(.semibold))
-                            .foregroundColor(Theme.text)
+                            .foregroundStyle(Theme.text)
                             .lineLimit(1)
 
                         Text(app.developer.isEmpty ? app.id : app.developer)
                             .font(.caption)
-                            .foregroundColor(Theme.textDim)
+                            .foregroundStyle(Theme.textDim)
                             .lineLimit(1)
 
                         if let status = compat.entry(app.id)?.status { CompatBadge(status: status) }
 
-                        if app.rating > 0 {
+                        if app.rating > 0 || !app.installs.isEmpty {
                             HStack(spacing: 3) {
-                                Image(systemName: "star.fill")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(.yellow)
-                                Text(String(format: "%.1f", app.rating))
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundColor(Theme.textDim)
+                                if app.rating > 0 {
+                                    Image(systemName: "star.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.yellow)
+                                    Text(String(format: "%.1f", app.rating))
+                                }
+                                if app.rating > 0 && !app.installs.isEmpty { Text("·") }
+                                if !app.installs.isEmpty { Text(app.installs) }
                             }
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Theme.textDim)
                         }
                     }
                 }
@@ -288,17 +438,22 @@ Button(action: {
 
         return Group {
             if isDownloading || progress != nil {
-                ZStack {
-                    Circle()
-                        .stroke(Color(.tertiarySystemFill), lineWidth: 3)
-                    Circle()
-                        .trim(from: 0, to: progress ?? 0.05)
-                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                    ProgressView()
-                        .scaleEffect(0.6)
+                Button {
+                    manager.cancelDownload(app.id)
+                } label: {
+                    ZStack {
+                        Circle()
+                            .stroke(Color(uiColor: .tertiarySystemFill), lineWidth: 3)
+                        Circle()
+                            .trim(from: 0, to: progress ?? 0.05)
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                        Image(systemName: "stop.fill").font(.system(size: 10)).foregroundStyle(Color.accentColor)
+                    }
+                    .frame(width: 32, height: 32)
                 }
-                .frame(width: 32, height: 32)
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Stop Download")
             } else {
                 Button {
                     manager.downloadAndInstall(app: app)
@@ -308,162 +463,22 @@ Button(action: {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
                 }
-                .huskBorderedProminent()
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
             }
         }
     }
 }
 
-// MARK: - App Detail Sheet
-
-struct PlayAppDetailSheet: View {
-    let app: PlayAPI.PlayApp
-    @Environment(\.presentationMode) private var huskPM
-    // Upstream adds @Environment(\.dismiss) here as well. Nothing in this file
-    // calls it -- both dismiss sites go through huskPM -- and it is iOS 15, so on
-    // this floor it is a compile error whether it is used or not.
-    @ObservedObject private var compat = CompatibilityStore.shared
-    @ObservedObject private var manager = PlayStoreManager.shared
-
-    var body: some View {
-        NavigationView {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    // Header: Icon, Title, Developer, Get Button
-                    HStack(spacing: 16) {
-                        HuskAsyncImage(url: URL(string: app.iconURL ?? "")) { phase in
-                            if let image = phase.image {
-                                image.resizable().aspectRatio(contentMode: .fit)
-                            } else {
-                                Color(.tertiarySystemFill)
-                            }
-                        }
-                        .frame(width: 76, height: 76)
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(app.title)
-                                .font(.title3.weight(.bold))
-                                .foregroundColor(Theme.text)
-                                .lineLimit(2)
-
-                            Text(app.developer)
-                                .font(.subheadline)
-                                .foregroundColor(Theme.textDim)
-                                .lineLimit(1)
-
-                            if let status = compat.entry(app.id)?.status { CompatBadge(status: status) }
-
-                            Spacer(minLength: 4)
-
-                            installAction
-                        }
-                    }
-
-                    Divider()
-
-                    // Metrics row
-                    HStack {
-                        metricItem(title: "Rating", value: app.rating > 0 ? String(format: "%.1f ★", app.rating) : "N/A")
-                        Spacer()
-                        metricItem(title: "Downloads", value: app.downloads.isEmpty ? "—" : app.downloads)
-                        Spacer()
-                        metricItem(title: "Version", value: app.versionString.isEmpty ? "Current" : app.versionString)
-                        if app.sizeBytes > 0 {
-                            Spacer()
-                            metricItem(title: "Size", value: ByteCountFormatter.string(fromByteCount: app.sizeBytes, countStyle: .file))
-                        }
-                    }
-                    .padding(.horizontal, 8)
-
-                    // Screenshots carousel
-                    if !app.screenshotURLs.isEmpty {
-                        Divider()
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Preview")
-                                .font(.headline)
-                                .foregroundColor(Theme.text)
-
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
-                                    ForEach(app.screenshotURLs, id: \.self) { url in
-                                        HuskAsyncImage(url: URL(string: url)) { phase in
-                                            if let image = phase.image {
-                                                image.resizable().aspectRatio(contentMode: .fit)
-                                            } else {
-                                                Color(.tertiarySystemFill)
-                                            }
-                                        }
-                                        .frame(height: 220)
-                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Description
-                    if !app.summary.isEmpty {
-                        Divider()
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("About this app")
-                                .font(.headline)
-                                .foregroundColor(Theme.text)
-
-                            Text(app.summary)
-                                .font(.body)
-                                .foregroundColor(Theme.textDim)
-                        }
-                    }
-                }
-                .padding(20)
-            }
-            .background(Theme.backdrop)
-            .navigationTitle(app.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { huskPM.wrappedValue.dismiss() }
-                }
-            }
-        }
-    }
-
-    private var installAction: some View {
-        let progress = manager.downloadProgress[app.id]
-        let isDownloading = manager.installingPackages.contains(app.id)
-
-        return Group {
-            if isDownloading || progress != nil {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text("Downloading…")
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(Theme.textDim)
-                }
-            } else {
-                Button {
-                    manager.downloadAndInstall(app: app)
-                    huskPM.wrappedValue.dismiss()
-                } label: {
-                    Text(app.isFree ? "GET" : app.formattedPrice)
-                        .font(.headline)
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 6)
-                }
-                .huskBorderedProminent()
-            }
-        }
-    }
-
-    private func metricItem(title: String, value: String) -> some View {
-        VStack(spacing: 4) {
-            Text(value)
-                .font(.subheadline.weight(.semibold))
-                .foregroundColor(Theme.text)
-            Text(title)
-                .font(.caption2)
-                .foregroundColor(Theme.textDim)
+/// The Store's pills.
+enum StoreShelf: String, CaseIterable, Identifiable {
+    case featured, games, apps
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .featured: return "Featured"
+        case .games: return "Games"
+        case .apps: return "Apps"
         }
     }
 }

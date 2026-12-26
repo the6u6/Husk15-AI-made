@@ -4,8 +4,8 @@
  *
  * Starting is asynchronous: the engine takes seconds to load, and the UI must stay up
  * meanwhile. The progress is in the log (husk_tl_attempt_log) and in husk_unity_state.
- * An engine cannot be unloaded, so a game that has been started stays loaded for the life
- * of the process; leaving its screen pauses it.
+ * Leaving a game's screen pauses it. Starting a different APK stops the current session
+ * first (Java apps reset; native engines are asked to quit and their libraries are forgotten).
  */
 #ifndef HUSK_TL_UNITY_APP_H
 #define HUSK_TL_UNITY_APP_H
@@ -21,7 +21,7 @@ enum { HUSK_UNITY_IDLE = 0, HUSK_UNITY_STARTING = 1, HUSK_UNITY_RUNNING = 2, HUS
 /*
  * Start the game in `apk`. `metal_layer` is the CAMetalLayer it draws into, `width`/`height` its
  * size in pixels. `angle_dylib` is the bundled libANGLE-shared.dylib; `ca_bundle` a PEM file of root
- * certificates. Returns false if a game is already started or the arguments are unusable.
+ * certificates. Returns false if a launch is already in progress or the arguments are unusable.
  */
 bool husk_unity_launch(const char *apk, const char *data_dir, void *metal_layer, int width, int height,
                        const char *angle_dylib, const char *ca_bundle);
@@ -83,6 +83,10 @@ void husk_java_insert_text(const char *utf8);
 void husk_java_delete_backward(void);
 void husk_java_text_action(void);
 void husk_java_keyboard_closed(void);
+/* The system's file picker for a Java app: the app asks with MIME types (comma-separated) and whether several files may be
+   picked; the host shows its document picker and answers with the paths of copies it made in the app's folder (n = 0: cancelled). */
+void husk_java_set_document_picker(void (*pick)(const char *mime_types, int multiple));
+void husk_java_documents_picked(const char *const *paths, int n);
 void husk_java_key(int android_keycode, int down);
 /* A Java app's WebViews are WKWebViews in a container the host puts right under the app's screen view, the same size, at the screen's
    scale (surface pixels per point). fresh: a new app (1), or the running one shown on a new screen view (0: its pages move over).
@@ -102,6 +106,8 @@ bool husk_flutter_text_multiline(void);
 void husk_flutter_set_keyboard_inset(int bottom);                     /* pixels of the view the keyboard covers */
 void husk_flutter_back(void);                                         /* Android's back button */
 void husk_flutter_set_close_handler(void (*fn)(void));                /* the app closed itself */
+/* Where fonts downloaded after install are (the CJK ones): /system/fonts files the bundle lacks are looked for there. */
+void husk_native_set_extra_fonts(const char *dir);
 void husk_native_set_system_files(const char *cacerts_dir, const char *fonts_root);
 /* Another APK of the app about to be launched (a split, an asset pack). Before the launch call; at most three. */
 void husk_native_add_package(const char *apk);
@@ -121,6 +127,15 @@ void husk_sdl_commit_text(const char *utf8);
 void husk_sdl_key(int keycode, int down);
 /* Soft keyboard for a cocos2d-x game. The handler is told (on the game's GL thread) 0 = toggle, 1 = show, 2 = hide. */
 void husk_cocos_set_keyboard_handler(void (*handler)(int action));
+/* A Unity game's keyboard (TouchScreenKeyboard): the game asks for it (action 1 with kind = TouchScreenKeyboardType | 0x100 secure
+ * | 0x200 multi-line) or puts it away (2), on its own thread. The keys edit the game's field; finish_text(1) is Done, (0) a dismissal;
+ * husk_unity_text copies the field as it stands. */
+void husk_unity_set_keyboard_handler(void (*handler)(int action, int kind));
+void husk_unity_insert_text(const char *utf8);
+void husk_unity_delete_backward(void);
+void husk_unity_finish_text(int done);
+void husk_unity_text(char *out, unsigned long cap);
+
 /* Soft keyboard for a GameActivity game (Minecraft): 1 = show, 2 = hide; the field's text is kept on the C side. */
 void husk_ga_set_keyboard_handler(void (*handler)(int action));
 void husk_ga_insert_text(const char *utf8);
@@ -145,8 +160,10 @@ void husk_gamepad_connect(int slot, const char *name);
 void husk_gamepad_disconnect(int slot);
 void husk_gamepad_update(int slot, unsigned buttons, float lx, float ly, float rx, float ry, float lt, float rt);
 
-/* The APK of the game started this session, or NULL. An engine cannot be loaded twice, nor two games at once. */
+/* The APK of the game started this session, or NULL when none is loaded. */
 const char *husk_native_loaded_apk(void);
+/* Stop the current app and forget its libraries. User-facing Play does not switch games this way. */
+void husk_native_unload(void);
 
 /* Whether the running game has no touch controls of its own and wants the on-screen controller (a PC game through DXVK). */
 bool husk_native_wants_controller(void);

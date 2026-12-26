@@ -18,6 +18,8 @@ public final class Native {
     /** The NDK looper of this thread: made with the Java one, and its callbacks run between messages. */
     public static native void nativeLooperPrepare();
     public static native boolean nativeLooperPoll();
+    /** True when Husk is stopping this app so another can start. */
+    public static native boolean sessionEnded();
     /** Class.getClassLoader for the app's own classes. */
     public static native void setAppClassLoader(ClassLoader loader);
     public static native String dataDir();
@@ -35,9 +37,11 @@ public final class Native {
     public static native void setClipboard(String text);
     public static native String getClipboard();
     public static native void share(String text);
+    public static native void pickDocuments(String mimeTypes, boolean multiple);   // the answer arrives through pollText ("f<path>", "F")
     public static native void setOrientation(int androidOrientation);
     public static native int[] insets();
     public static native boolean nightMode();                // the phone is in dark mode                     // left, top, right, bottom of the screen the app must keep clear
+    public static native boolean is24Hour();                 // the phone's clock shows 24-hour time
     public static native void vibrate(long ms);
     public static native void openUrl(String url);
     public static native void exit();

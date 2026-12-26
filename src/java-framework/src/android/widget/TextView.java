@@ -292,7 +292,23 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
     public void setTextCursorDrawable(Drawable d) { mCursorDrawable = d; invalidate(); }
     public void setTextCursorDrawable(int r) { setTextCursorDrawable(r != 0 ? getContext().getDrawable(r) : null); }
     public Drawable getTextCursorDrawable() { return mCursorDrawable; }
-    public void setTextSelectHandle(Drawable d) {} public void setTextSelectHandle(int r) {} public void setTextSelectHandleLeft(Drawable d) {} public void setTextSelectHandleRight(Drawable d) {}
+    /* the selection handles (API 29): never null on Android, as React Native's TextInput checks; the framework's own, else a plain shape */
+    private Drawable mSelectHandle, mSelectHandleLeft, mSelectHandleRight;
+    private Drawable handle(String name) {
+        int id = 0;
+        try { id = getContext().getResources().getIdentifier(name, "drawable", "android"); } catch (Throwable t) {}
+        Drawable d = null;
+        if (id != 0) try { d = getContext().getDrawable(id); } catch (Throwable t) {}
+        if (d == null) { android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable(); g.setShape(android.graphics.drawable.GradientDrawable.OVAL); g.setColor(0xff4285f4); g.setSize(44, 44); d = g; }
+        return d;
+    }
+    public void setTextSelectHandle(Drawable d) { mSelectHandle = d; } public void setTextSelectHandle(int r) { setTextSelectHandle(r != 0 ? getContext().getDrawable(r) : null); }
+    public void setTextSelectHandleLeft(Drawable d) { mSelectHandleLeft = d; } public void setTextSelectHandleRight(Drawable d) { mSelectHandleRight = d; }
+    public void setTextSelectHandleLeft(int r) { setTextSelectHandleLeft(r != 0 ? getContext().getDrawable(r) : null); }
+    public void setTextSelectHandleRight(int r) { setTextSelectHandleRight(r != 0 ? getContext().getDrawable(r) : null); }
+    public Drawable getTextSelectHandle() { if (mSelectHandle == null) mSelectHandle = handle("text_select_handle_middle"); return mSelectHandle; }
+    public Drawable getTextSelectHandleLeft() { if (mSelectHandleLeft == null) mSelectHandleLeft = handle("text_select_handle_left"); return mSelectHandleLeft; }
+    public Drawable getTextSelectHandleRight() { if (mSelectHandleRight == null) mSelectHandleRight = handle("text_select_handle_right"); return mSelectHandleRight; }
     public void setShadowLayer(float radius, float dx, float dy, int color) { mShadowRadius = radius; mShadowDx = dx; mShadowDy = dy; mShadowColor = color; mTextPaint.setShadowLayer(radius, dx, dy, color); invalidate(); }
     public float getShadowRadius() { return mShadowRadius; } public float getShadowDx() { return mShadowDx; } public float getShadowDy() { return mShadowDy; } public int getShadowColor() { return mShadowColor; }
     public TextPaint getPaint() { return mTextPaint; }
@@ -581,7 +597,10 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
     @Override public int getBaseline() { if (mLayout == null) return super.getBaseline(); return getExtendedPaddingTop() + verticalOffset() + mLayout.getLineBaseline(0); }
 
     // ---- compound drawables
-    public void setCompoundDrawables(Drawable l, Drawable t, Drawable r, Drawable b) {
+    public void setCompoundDrawables(Drawable l, Drawable t, Drawable r, Drawable b) { applyCompoundDrawables(l, t, r, b); }
+    /* not overridable: setCompoundDrawables and setCompoundDrawablesRelative both store through here, as Android's do, so a
+       subclass that overrides one by calling the other (MJLauncher's ExtendedButton) does not recurse */
+    private void applyCompoundDrawables(Drawable l, Drawable t, Drawable r, Drawable b) {
         Drawable[] d = { l, t, r, b };
         for (Drawable o : mDrawables) if (o != null) o.setCallback(null);
         for (Drawable x : d) if (x != null) { x.setCallback(this); if (x.isStateful()) x.setState(getDrawableState()); if (mDrawableTint != null) x.setTintList(mDrawableTint); }
@@ -596,9 +615,15 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
         Context c = getContext();
         setCompoundDrawablesWithIntrinsicBounds(l != 0 ? c.getDrawable(l) : null, t != 0 ? c.getDrawable(t) : null, r != 0 ? c.getDrawable(r) : null, b != 0 ? c.getDrawable(b) : null);
     }
-    public void setCompoundDrawablesRelative(Drawable s, Drawable t, Drawable e, Drawable b) { setCompoundDrawables(s, t, e, b); }
-    public void setCompoundDrawablesRelativeWithIntrinsicBounds(Drawable s, Drawable t, Drawable e, Drawable b) { setCompoundDrawablesWithIntrinsicBounds(s, t, e, b); }
-    public void setCompoundDrawablesRelativeWithIntrinsicBounds(int s, int t, int e, int b) { setCompoundDrawablesWithIntrinsicBounds(s, t, e, b); }
+    public void setCompoundDrawablesRelative(Drawable s, Drawable t, Drawable e, Drawable b) { applyCompoundDrawables(s, t, e, b); }
+    public void setCompoundDrawablesRelativeWithIntrinsicBounds(Drawable s, Drawable t, Drawable e, Drawable b) {
+        for (Drawable d : new Drawable[] { s, t, e, b }) if (d != null) d.setBounds(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight());
+        setCompoundDrawablesRelative(s, t, e, b);
+    }
+    public void setCompoundDrawablesRelativeWithIntrinsicBounds(int s, int t, int e, int b) {
+        Context c = getContext();
+        setCompoundDrawablesRelativeWithIntrinsicBounds(s != 0 ? c.getDrawable(s) : null, t != 0 ? c.getDrawable(t) : null, e != 0 ? c.getDrawable(e) : null, b != 0 ? c.getDrawable(b) : null);
+    }
     public Drawable[] getCompoundDrawables() { return mDrawables.clone(); }
     public Drawable[] getCompoundDrawablesRelative() { return mDrawables.clone(); }
     public void setCompoundDrawablePadding(int p) { mDrawablePadding = p; relayout(); }
@@ -627,7 +652,9 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
     public int getTotalPaddingBottom() { return getExtendedPaddingBottom() + bottomVerticalOffset(); }
 
     // ---- layout
-    private void relayout() { mLayoutDirty = true; mHintLayout = null; requestLayout(); invalidate(); }
+    /* before the first layout there is nothing drawn to invalidate, and AOSP does not (checkForRelayout runs only with an mLayout):
+       a view overriding invalidate() to set its own text (Night Dream's clock) would otherwise recurse while it is inflated */
+    private void relayout() { mLayoutDirty = true; mHintLayout = null; requestLayout(); if (mLayout != null) invalidate(); }
     private int desiredWidth(CharSequence t) { return t == null ? 0 : (int) Math.ceil(Layout.getDesiredWidth(t, mTextPaint)); }
     private Layout makeLayout(CharSequence text, int width, boolean hint) {
         if (width < 0) width = 0;
@@ -1013,9 +1040,6 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
     public android.view.inputmethod.TextBoundsInfo getTextBoundsInfo(android.graphics.RectF p0) { return null; }
     public android.text.TextDirectionHeuristic getTextDirectionHeuristic() { return null; }
     public android.os.LocaleList getTextLocales() { return null; }
-    public android.graphics.drawable.Drawable getTextSelectHandle() { return null; }
-    public android.graphics.drawable.Drawable getTextSelectHandleLeft() { return (android.graphics.drawable.Drawable) huskFill.get("TextSelectHandleLeft"); }
-    public android.graphics.drawable.Drawable getTextSelectHandleRight() { return (android.graphics.drawable.Drawable) huskFill.get("TextSelectHandleRight"); }
     public java.util.Locale getTextServicesLocale() { return null; }
     protected int getTopPaddingOffset() { return 0; }
     public int getTypefaceStyle() { return 0; }
@@ -1089,8 +1113,6 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
     public void setShiftDrawingOffsetForStartOverhang(boolean p0) { huskFill.put("ShiftDrawingOffsetForStartOverhang", Boolean.valueOf(p0)); }
     public java.lang.Runnable setTextAsync(java.lang.CharSequence p0) { return null; }
     public void setTextOperationUser(android.os.UserHandle p0) {}
-    public void setTextSelectHandleLeft(int p0) { huskFill.put("TextSelectHandleLeft", Integer.valueOf(p0)); }
-    public void setTextSelectHandleRight(int p0) { huskFill.put("TextSelectHandleRight", Integer.valueOf(p0)); }
     public void setUseBoundsForWidth(boolean p0) { huskFill.put("UseBoundsForWidth", Boolean.valueOf(p0)); }
     public boolean shouldTrackHandwritingArea() { return false; }
     public boolean showUIForTouchScreen() { return false; }

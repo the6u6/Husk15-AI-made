@@ -1,55 +1,378 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// What iOS 15 lacks of the SwiftUI Husk uses (#92, #131: TrollStore reaches iOS 15). On iOS 16 and later each of these is the
+// system's own; on iOS 15 a stand-in that looks and behaves close enough. LabeledContent and NavigationStack are defined here
+// under SwiftUI's names, so the views that use them need no change; the rest are modifiers and views with Husk's own names.
 import SwiftUI
 import UIKit
 
-// The iOS 15 support layer. Husk's app target deploys to iOS 15.0 (see
-// project.yml), and the SwiftUI it was originally written against needs 16.0
-// and 17.0. Everything in this file stands in for one of those, so the call
-// sites read as ordinary Husk code rather than as availability checks.
-//
-// What is deliberately NOT here:
-//
-//   * The two extensions. HuskDownloadsWidget keeps its 16.1 floor (Live
-//     Activities are 16.1) and HuskJITHelper its 26.0 floor (Built-in StikJIT
-//     needs it). Both are embedded in the app and both simply fail to load
-//     below their own floor -- a plugin above the host's version is legal,
-//     pluginkit just never registers it. Their sources are already guarded:
-//     see @available(iOS 16.1, *) in Shared/HuskDownloadActivity.swift and the
-//     #available(iOS 16.1, *) branches in Downloads.swift, which is what keeps
-//     the Live Activity from starting on a phone that cannot draw one.
-//
-//   * JIT. It is not a SwiftUI problem. On iOS 15 there is no TXM, so the
-//     debugger-writes-into-RX-pages trick in docs/02-jit-substrate.md has
-//     nothing to fight, and TrollStore's checkm8 range covers 15.0-15.8.x.
-//     A pre-15 build is no harder to give executable memory than a 26+ one.
-//
-// The one genuine behaviour loss is `NavigationLink(value:)` +
-// `.navigationDestination(for:)`, which needs a path-based stack that only
-// exists from iOS 16. `HuskNavStack` below replaces it; see the note there.
+// MARK: - LabeledContent
 
-// MARK: - Navigation (iOS 16.0)
+/// A label with its value on the right, as SwiftUI's LabeledContent draws it in a Form.
+struct LabeledContent<Label: View, Content: View>: View {
+    private let label: Label
+    private let content: Content
 
-/// A stack of a root page and at most one pushed page.
-///
-/// `NavigationView(path:)` and `.navigationDestination(for:)` are both iOS 16,
-/// and iOS 15's `NavigationView` has no path at all. Husk never stacks deeper
-/// than one level -- a tile opens a page and Back returns to the list -- so the
-/// whole thing collapses to "the head of the path, or nothing", with Back in
-/// the toolbar doing what the system's chevron did.
-///
-/// `path` stays a `[T]` rather than a `T?` so the Router keeps its one
-/// shape: `resumeSwitch()` and `openFiles(at:)` set it from outside, and this
-/// reads it as a binding.
+    init(@ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label) {
+        self.label = label()
+        self.content = content()
+    }
+
+    var body: some View {
+        if #available(iOS 16, *) {
+            SwiftUI.LabeledContent { content } label: { label }
+        } else {
+            HStack(alignment: .firstTextBaseline) {
+                label
+                Spacer(minLength: 12)
+                content.foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+            }
+        }
+    }
+}
+
+extension LabeledContent where Label == Text, Content == Text {
+    init<Title: StringProtocol, Value: StringProtocol>(_ title: Title, value: Value) {
+        self.init(content: { Text(value) }, label: { Text(title) })
+    }
+}
+
+extension LabeledContent where Label == Text {
+    init<Title: StringProtocol>(_ title: Title, @ViewBuilder content: () -> Content) {
+        self.init(content: content, label: { Text(title) })
+    }
+}
+
+// MARK: - NavigationStack
+
+/// The pushed screens of an iOS 15 stack: the path, as values, and how to make each value's screen.
+final class HuskNavigation: ObservableObject {
+    @Published var path: [AnyHashable] = []
+    var destinations: [ObjectIdentifier: (AnyHashable) -> AnyView?] = [:]
+    /// A binding the stack was given: changes go both ways.
+    var external: (get: () -> [AnyHashable], set: ([AnyHashable]) -> Void)?
+
+    func push(_ value: AnyHashable) { setPath(path + [value]) }
+    func setPath(_ new: [AnyHashable]) {
+        path = new
+        external?.set(new)
+    }
+    func screen(for value: AnyHashable) -> AnyView {
+        let typed = ObjectIdentifier(type(of: value.base))
+        if let view = destinations[typed]?(value) { return view }
+        // NavigationView on iOS 15 sometimes boxes the path value so type(of:) misses;
+        // try every registered destination (each returns nil when the type is wrong).
+        for build in destinations.values {
+            if let view = build(value) { return view }
+        }
+        return AnyView(
+            Text("This page could not be opened.")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+    }
+}
+
+private struct HuskNavigationKey: EnvironmentKey { static let defaultValue: HuskNavigation? = nil }
+extension EnvironmentValues {
+    var huskNavigation: HuskNavigation? {
+        get { self[HuskNavigationKey.self] }
+        set { self[HuskNavigationKey.self] = newValue }
+    }
+}
+
+/// SwiftUI's NavigationStack on iOS 16 and later; on iOS 15 a NavigationView whose pushed screens follow the same path, one hidden
+/// link per level.
+struct NavigationStack<Root: View>: View {
+    private let root: Root
+    private let modern: () -> AnyView
+    private let pathGet: (() -> [AnyHashable])?
+    private let pathSet: (([AnyHashable]) -> Void)?
+    @StateObject private var navigation = HuskNavigation()
+
+    init(@ViewBuilder root: () -> Root) {
+        let r = root()
+        self.root = r
+        modern = {
+            if #available(iOS 16, *) { return AnyView(SwiftUI.NavigationStack { r }) }
+            return AnyView(r)
+        }
+        pathGet = nil
+        pathSet = nil
+    }
+
+    init<Element: Hashable>(path: Binding<[Element]>, @ViewBuilder root: () -> Root) {
+        let r = root()
+        self.root = r
+        modern = {
+            if #available(iOS 16, *) { return AnyView(SwiftUI.NavigationStack(path: path) { r }) }
+            return AnyView(r)
+        }
+        pathGet = { path.wrappedValue.map { AnyHashable($0) } }
+        pathSet = { path.wrappedValue = $0.compactMap { $0.base as? Element } }
+    }
+
+    var body: some View {
+        if #available(iOS 16, *) {
+            modern()
+        } else {
+            // iOS 15 (#159, #181): hidden NavigationLinks (isActive) pushed empty screens there, so the top of the path is shown
+            // instead, in a navigation view of its own over the root, with a Back button that pops it
+            ZStack {
+                // NavigationView does not pass custom environment values to its root on iOS 15.
+                NavigationView {
+                    root.environment(\.huskNavigation, navigation)
+                }
+                .navigationViewStyle(.stack)
+                if let top = navigation.path.last {
+                    NavigationView {
+                        navigation.screen(for: top)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .toolbar {
+                                ToolbarItem(placement: .navigationBarLeading) {
+                                    Button { navigation.setPath(Array(navigation.path.dropLast())) } label: {
+                                        Label("Back", systemImage: "chevron.left").labelStyle(.titleAndIcon)
+                                    }
+                                }
+                            }
+                            .environment(\.huskNavigation, navigation)
+                    }
+                    .navigationViewStyle(.stack)
+                    .background(Console.page.ignoresSafeArea())
+                    .id(navigation.path.count)
+                    .transition(.move(edge: .trailing))
+                    .zIndex(Double(navigation.path.count))
+                }
+            }
+            .animation(.easeOut(duration: 0.25), value: navigation.path.count)
+            .environment(\.huskNavigation, navigation)
+            .onAppear {
+                if let pathGet, let pathSet {
+                    navigation.external = (pathGet, pathSet)
+                    navigation.path = pathGet()
+                }
+            }
+            .onChange(of: pathGet?() ?? []) { new in
+                if new != navigation.path { navigation.path = new }
+            }
+        }
+    }
+}
+
+/// One pushed screen of an iOS 15 stack, and the link to the next.
+private struct HuskNavigationLevel: View {
+    let level: Int
+    @ObservedObject var navigation: HuskNavigation
+
+    var body: some View {
+        NavigationLink(isActive: Binding(get: { navigation.path.count > level },
+                                         set: { active in
+                                             if !active, navigation.path.count > level { navigation.setPath(Array(navigation.path.prefix(level))) }
+                                         })) {
+            if navigation.path.count > level {
+                navigation.screen(for: navigation.path[level])
+                    .background(HuskNavigationLevel(level: level + 1, navigation: navigation))
+                    .environment(\.huskNavigation, navigation)
+            }
+        } label: { EmptyView() }
+        .hidden()
+    }
+}
+
+/// Records an iOS 15 stack's screen for a type of value, as navigationDestination(for:) does.
+private struct HuskDestinationRegistrar<D: Hashable, Screen: View>: ViewModifier {
+    @Environment(\.huskNavigation) private var navigation
+    let builder: (D) -> Screen
+
+    func body(content: Content) -> some View {
+        register()
+        return content.onAppear(perform: register)
+    }
+
+    private func register() {
+        navigation?.destinations[ObjectIdentifier(D.self)] = { value in
+            (value.base as? D).map { AnyView(builder($0)) }
+        }
+    }
+}
+
+extension View {
+    /// navigationDestination(for:destination:), which iOS 15 does not have.
+    @ViewBuilder
+    func huskDestination<D: Hashable, Screen: View>(for type: D.Type, @ViewBuilder destination: @escaping (D) -> Screen) -> some View {
+        if #available(iOS 16, *) {
+            navigationDestination(for: type, destination: destination)
+        } else {
+            modifier(HuskDestinationRegistrar(builder: destination))
+        }
+    }
+}
+
+/// NavigationLink(value:label:): pushes a value onto the stack's path.
+struct HuskLink<Value: Hashable, Label: View>: View {
+    @Environment(\.huskNavigation) private var navigation
+    let value: Value
+    let label: Label
+
+    init(value: Value, @ViewBuilder label: () -> Label) {
+        self.value = value
+        self.label = label()
+    }
+
+    var body: some View {
+        if #available(iOS 16, *) {
+            NavigationLink(value: value) { label }
+        } else {
+            Button { navigation?.push(AnyHashable(value)) } label: { label }
+                .buttonStyle(.plain)
+        }
+    }
+}
+
+// MARK: - Sharing
+
+/// ShareLink(item:subject:message:label:) for a file; on iOS 15 the share sheet.
+struct HuskShareLink<Label: View>: View {
+    let item: URL
+    let subject: Text?
+    let message: Text?
+    let label: Label
+    @State private var sharing = false
+
+    init(item: URL, subject: Text? = nil, message: Text? = nil, @ViewBuilder label: () -> Label) {
+        self.item = item
+        self.subject = subject
+        self.message = message
+        self.label = label()
+    }
+
+    var body: some View {
+        if #available(iOS 16, *) {
+            ShareLink(item: item, subject: subject ?? Text(""), message: message ?? Text("")) { label }
+        } else {
+            Button { sharing = true } label: { label }
+                .sheet(isPresented: $sharing) { HuskActivitySheet(items: [item]) }
+        }
+    }
+}
+
+private struct HuskActivitySheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Modifiers
+
+enum HuskDetent: Hashable { case medium, large, height(CGFloat) }
+
+extension View {
+    @ViewBuilder
+    func huskDetents(_ detents: Set<HuskDetent>, dragIndicator: Bool = false) -> some View {
+        if #available(iOS 16, *) {
+            presentationDetents(Set(detents.map { d -> PresentationDetent in
+                switch d { case .medium: return .medium; case .large: return .large; case .height(let h): return .height(h) }
+            }))
+                .presentationDragIndicator(dragIndicator ? .visible : .automatic)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func huskHideSystemOverlays(_ hide: Bool = true) -> some View {
+        if #available(iOS 16, *) { persistentSystemOverlays(hide ? .hidden : .automatic) } else { self }
+    }
+
+    @ViewBuilder
+    func huskDefersSystemGestures(on edges: Edge.Set) -> some View {
+        if #available(iOS 16, *) { defersSystemGestures(on: edges) } else { self }
+    }
+
+    @ViewBuilder
+    func huskHideScrollIndicators() -> some View {
+        if #available(iOS 16, *) { scrollIndicators(.hidden) } else { self }
+    }
+
+    @ViewBuilder
+    func huskDismissKeyboardOnScroll() -> some View {
+        if #available(iOS 16, *) { scrollDismissesKeyboard(.interactively) } else { self }
+    }
+
+    @ViewBuilder
+    func huskNavigationBar(hidden: Bool) -> some View {
+        if #available(iOS 16, *) { toolbar(hidden ? .hidden : .visible, for: .navigationBar) } else { navigationBarHidden(hidden) }
+    }
+
+    @ViewBuilder
+    func huskBold() -> some View {
+        if #available(iOS 16, *) { bold() } else { font(.body.weight(.semibold)) }
+    }
+}
+
+extension Color {
+    /// Color.gradient, which iOS 15 does not have: the plain colour there.
+    var huskGradient: AnyShapeStyle {
+        if #available(iOS 16, *) { return AnyShapeStyle(gradient) }
+        return AnyShapeStyle(self)
+    }
+}
+
+extension Locale {
+    /// The two-letter language and region, from the API each iOS version has.
+    var huskLanguageCode: String? {
+        if #available(iOS 16, *) { return language.languageCode?.identifier }
+        return languageCode
+    }
+    var huskRegionCode: String? {
+        if #available(iOS 16, *) { return region?.identifier }
+        return regionCode
+    }
+}
+
+// MARK: - pages
+
+/// A page's List on Husk's navy: the page colour behind it and cards for its rows (iOS 15 keeps the system's grouped
+/// background, which it cannot hide).
+struct HuskPageList<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        if #available(iOS 16, *) {
+            List { Group { content }.listRowBackground(Console.card) }
+                .scrollContentBackground(.hidden)
+                .background(Console.page.ignoresSafeArea())
+        } else {
+            List { content }
+        }
+    }
+}
+
+/// The same for a Form: settings pages on the navy too.
+struct HuskForm<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        if #available(iOS 16, *) {
+            Form { Group { content }.listRowBackground(Console.card) }
+                .scrollContentBackground(.hidden)
+                .background(Console.page.ignoresSafeArea())
+        } else {
+            Form { content }
+        }
+    }
+}
+
+// MARK: - Husk15 fork compatibility bridges
+// The fork previously used its own names (HuskNavStack, HuskLabeledContent,
+// HuskShareButton, huskDetent singular, etc.). Upstream renamed/reshaped some
+// of these. Keep thin bridges so both naming styles compile.
+
+typealias HuskLabeledContent = LabeledContent
+
 struct HuskNavStack<T: Hashable, Root: View, Page: View>: View {
     @Binding private var path: [T]
     private let backTitle: String
     private let makeRoot: () -> Root
     private let makePage: (T) -> Page
 
-    // Explicit rather than a memberwise initialiser, so the two closures are
-    // unambiguously `@ViewBuilder` parameters. They are stored and called from
-    // `body`, never built eagerly: `page` is handed the route only once there
-    // is a route to hand it.
     init(path: Binding<[T]>, backTitle: String,
          @ViewBuilder root: @escaping () -> Root,
          @ViewBuilder page: @escaping (T) -> Page) {
@@ -60,213 +383,33 @@ struct HuskNavStack<T: Hashable, Root: View, Page: View>: View {
     }
 
     var body: some View {
-        NavigationView {
-            Group {
-                if let head = path.first {
-                    makePage(head)
-                        .navigationBarHidden(false)
-                        .toolbar {
-                            ToolbarItem(placement: .navigationBarLeading) {
-                                Button(backTitle) { path.removeAll() }
+        if #available(iOS 16, *) {
+            SwiftUI.NavigationStack(path: $path) {
+                makeRoot()
+                    .navigationDestination(for: T.self) { item in makePage(item) }
+            }
+        } else {
+            // iOS 14/15 fallback: show root or top page (single-level).
+            NavigationView {
+                Group {
+                    if let head = path.first {
+                        makePage(head)
+                            .navigationBarHidden(false)
+                            .toolbar {
+                                ToolbarItem(placement: .navigationBarLeading) {
+                                    Button(backTitle) { path.removeAll() }
+                                }
                             }
-                        }
-                } else {
-                    makeRoot()
+                    } else {
+                        makeRoot()
+                    }
                 }
             }
+            .navigationViewStyle(.stack)
         }
     }
 }
 
-
-// MARK: - LabeledContent (iOS 16.0)
-
-/// Husk's `LabeledContent`: a label leading, its value trailing.
-///
-/// The same three shapes SwiftUI vends, with SwiftUI's own overload set copied
-/// across verbatim -- the `StringProtocol`/`LocalizedStringKey` pairing is what
-/// lets `HuskLabeledContent("Size", value: someString)` resolve at all, and
-/// picking the wrong one makes string literals silently ambiguous.
-/// Husk's `LabeledContent`: a label leading, its value trailing.
-///
-/// Deliberately NOT generic, and that is the whole point of the shape. The
-/// obvious version is `struct HuskLabeledContent<Label: View, Value: View>` with
-/// SwiftUI's overloads as constrained extensions, copied over as closely as they
-/// can be. That does not compile:
-///
-///     extension HuskLabeledContent where Value == Text {
-///         init<S>(_ title: S, value: S) ... {
-///             self.init(_value: Text(value), _label: Text(title))   // <- here
-///         }
-///     }
-///     error: cannot convert value of type 'Text' to expected argument type 'Label'
-///
-/// A constrained extension cannot make the solver substitute an unbound generic
-/// parameter. Constraining `Value` leaves `Label` abstract, so `Text` will not
-/// convert to it; constraining `Label` instead leaves `Value` abstract and gives
-/// the mirror-image `cannot convert value of type 'V' to expected argument type
-/// 'Value'`. Constraining both is not possible, because the custom-value
-/// overloads genuinely need `Value` open.
-///
-/// Two `AnyView` boxes and a `String`-free label sidestep the whole problem:
-/// nothing is abstract, so there is nothing to substitute. These rows are a
-/// label and a leaf value, so the erasure costs nothing worth measuring.
-struct HuskLabeledContent: View {
-    private let label: AnyView
-    private let value: AnyView
-
-    init<S: StringProtocol, V: StringProtocol>(_ title: S, value: V) {
-        self.label = AnyView(Text(title))
-        self.value = AnyView(Text(value))
-    }
-
-    init<S: StringProtocol, V: View>(_ title: S, @ViewBuilder value: () -> V) {
-        self.label = AnyView(Text(title))
-        self.value = AnyView(value())
-    }
-
-    // `value` comes first, exactly as SwiftUI declares it: with more than one
-    // trailing closure the first binds to the first parameter, and
-    // `HuskLabeledContent { value } label: { label }` has to read that way.
-    init(@ViewBuilder value: () -> some View, @ViewBuilder label: () -> some View) {
-        self.value = AnyView(value())
-        self.label = AnyView(label())
-    }
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            label
-                .frame(maxWidth: .infinity, alignment: .leading)
-            value
-                .multilineTextAlignment(.trailing)
-                // Compat15 stands in for iOS 16 and 17, but it is still compiled
-                // at whatever floor the app has -- 14.0 in the experiment -- so
-                // it may not reach for anything above that either. The iOS 15
-                // port wrote foregroundStyle here, which was correct at 15.0 and
-                // is not at 14.0. The file is excluded from the sweep for the
-                // same reason it is excluded from the banned-API grep: it is
-                // where the shims live.
-                .foregroundColor(.secondary)
-        }
-    }
-}
-
-// MARK: - Sheet detents (iOS 16.0)
-
-/// The subset of `PresentationDetent` Husk asks for.
-///
-/// `PresentationDetent` itself is iOS 16, so it cannot appear in a signature
-/// the 15.0 compiler has to check. Naming our own type keeps the `#available`
-/// test in one place below.
-enum HuskDetent {
-    case medium
-    case large
-    case height(CGFloat)
-}
-
-extension View {
-    /// `.presentationDetents(...)`. Below iOS 16 a sheet presents at the height
-    /// its content wants, which is what every call site here already asks for,
-    /// so this is a no-op rather than a fallback.
-    @ViewBuilder
-    func huskDetent(_ detent: HuskDetent) -> some View {
-        if #available(iOS 16.0, *) {
-            self.presentationDetents(detent.swiftUIDetents)
-        } else {
-            self
-        }
-    }
-
-    /// `.presentationDetents(...)` with more than one detent. huskDetent takes
-    /// one; upstream's `.presentationDetents([.medium, .large])` means the user
-    /// may pick either, and collapsing the set to .large would take the
-    /// half-height sheet away on iOS 16+ for nothing.
-    @ViewBuilder
-    func huskDetents(_ detents: HuskDetent...) -> some View {
-        if #available(iOS 16.0, *) {
-            self.presentationDetents(
-                detents.reduce(into: Set<PresentationDetent>()) { $0.formUnion($1.swiftUIDetents) })
-        } else {
-            self
-        }
-    }
-
-    /// `.presentationDragIndicator(.visible)`.
-    @ViewBuilder
-    func huskDragIndicator() -> some View {
-        if #available(iOS 16.0, *) {
-            self.presentationDragIndicator(.visible)
-        } else {
-            self
-        }
-    }
-}
-
-@available(iOS 16.0, *)
-extension HuskDetent {
-    var swiftUIDetents: Set<PresentationDetent> {
-        switch self {
-        case .medium: return [.medium]
-        case .large: return [.large]
-        case .height(let points): return [.height(points)]
-        }
-    }
-}
-
-// MARK: - Animation (iOS 17.0)
-
-extension Animation {
-    /// `Animation.huskSnappy`, which is iOS 17. `spring(duration:bounce:)` has been
-    /// there since iOS 13, and these are the values Apple's own `snappy` uses.
-    static var huskSnappy: Animation {
-        .spring(duration: 0.5, bounce: 0.15)
-    }
-
-    static func huskSnappy(duration: TimeInterval) -> Animation {
-        .spring(duration: duration, bounce: 0.15)
-    }
-}
-
-extension View {
-    /// `.animation(_:value:)`, which is iOS 17.
-    ///
-    /// The one-argument `.animation(_:)` underneath still works; it is merely
-    /// soft-deprecated since iOS 15, and it is the only form that needs no
-    /// restructuring of the state mutation it is watching. It differs in
-    /// animating on any animatable change rather than only when `value` does,
-    /// which is invisible at every call site here -- they are a log tailing, a
-    /// toast fading, a page sliding.
-    func huskAnimation<V: Equatable>(_ anim: Animation? = .default, value: V) -> some View {
-        self.animation(anim)
-    }
-}
-
-// MARK: - Orientation (iOS 16.0)
-
-/// iOS 16's way of asking the window to rotate.
-///
-/// It lives here rather than inline in `HuskOrientation` for two reasons. Below
-/// iOS 16 there is nothing to call, so the caller has to branch; and both names
-/// here are iOS 16, so keeping them out of the caller's file is what lets a
-/// grep-based check assert that no iOS 16 API survives outside this file at all
-/// (see `assert no iOS 16/17-only API crept back in` in the build workflow).
-@available(iOS 16.0, *)
-func huskRequestGeometryUpdate(_ scene: UIWindowScene,
-                               _ mask: UIInterfaceOrientationMask,
-                               onRefused: @escaping (Error) -> Void) {
-    var vc = scene.keyWindow?.rootViewController
-    while let v = vc {
-        v.setNeedsUpdateOfSupportedInterfaceOrientations()
-        vc = v.presentedViewController
-    }
-    scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask), errorHandler: onRefused)
-}
-
-
-/// `ShareLink(item:)`, built on the `ShareSheet` the app already had.
-///
-/// Rendered as a plain `Button` so whatever `.buttonStyle` the caller chained
-/// onto `ShareLink` keeps working.
 struct HuskShareButton<Label: View>: View {
     let items: [Any]
     private let label: Label
@@ -283,35 +426,36 @@ struct HuskShareButton<Label: View>: View {
     }
 }
 
-// MARK: - Persistent system overlays (iOS 16.0)
-
 extension View {
-    /// `.persistentSystemOverlays(.hidden)`, which is iOS 16.
-    ///
-    /// A no-op, and it cannot be anything else below iOS 16. The home
-    /// indicator's auto-hide is `UIViewController.prefersHomeIndicatorAutoHidden`,
-    /// which is **get-only**: a controller overrides it, and nothing can assign
-    /// it on another controller. `setNeedsUpdateOfHomeIndicatorAutoHidden()` only
-    /// makes the system re-ask the controller that already answers the question.
-    /// So the view that wants this has to *be* the view controller, which a view
-    /// modifier has no way to arrange.
-    ///
-    /// Two attempts, both of which failed to compile, and both worth recording
-    /// because they are the two things this looks like it should be:
-    ///
-    ///   `UIApplication.isHomeIndicatorAutoHidden = true`
-    ///       That property does not exist. Home indicator auto-hide is a view
-    ///       controller property and has no application-level counterpart.
-    ///
-    ///   walk to the presenting controller and set `prefersHomeIndicatorAutoHidden`
-    ///       Get-only, so "set" is not available on it. The representable could
-    ///       override it for itself and that would achieve nothing: a
-    ///       representable in a .background() is a child of the presenting
-    ///       controller, and the system consults the topmost one.
-    ///
-    /// Kept as a shim so the call site stays honest about wanting this, and so
-    /// a build at iOS 16 can restore it by replacing one body. What is lost on
-    /// 14 and 15: the home indicator stays visible over a running PS4 game. The
-    /// status bar is `.statusBarHidden(true)`'s job and is unaffected.
-    func huskPersistentOverlaysHidden() -> some View { self }
+    /// Singular form kept for fork call sites.
+    @ViewBuilder
+    func huskDetent(_ detent: HuskDetent) -> some View {
+        huskDetents([detent])
+    }
+
+    /// Fork name for persistent system overlay hiding.
+    func huskPersistentOverlaysHidden() -> some View { huskHideSystemOverlays(true) }
+
+    /// iOS 17 `.animation(_:value:)` compat used by the fork.
+    func huskAnimation<V: Equatable>(_ anim: Animation? = .default, value: V) -> some View {
+        self.animation(anim)
+    }
+}
+
+extension Animation {
+    static var huskSnappy: Animation { .spring(duration: 0.5, bounce: 0.15) }
+    static func huskSnappy(duration: TimeInterval) -> Animation { .spring(duration: duration, bounce: 0.15) }
+}
+
+/// iOS 16 orientation geometry update (kept for fork call sites).
+@available(iOS 16.0, *)
+func huskRequestGeometryUpdate(_ scene: UIWindowScene,
+                               _ mask: UIInterfaceOrientationMask,
+                               onRefused: @escaping (Error) -> Void) {
+    var vc = scene.keyWindow?.rootViewController
+    while let v = vc {
+        v.setNeedsUpdateOfSupportedInterfaceOrientations()
+        vc = v.presentedViewController
+    }
+    scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask), errorHandler: onRefused)
 }

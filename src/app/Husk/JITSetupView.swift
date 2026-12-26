@@ -13,38 +13,33 @@ struct JITSetupFlow: View {
 
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var pairing = OnDevicePairing.shared
-    /// The step in front of `choose`, or nil for the chooser itself.
-    ///
-    /// This was `[Step]` bound to `NavigationView(path:)`, which is iOS 16.
-    /// No step was ever popped one at a time -- Back returned to `choose` and
-    /// that was the only thing on the stack below -- so a single optional is
-    /// the same flow with a different shape.
-    @State private var step: Step?
-    @State private var importing = false
-    @Environment(\.presentationMode) private var huskPM
+    @State private var path: [Step] = []
+    @Environment(\.dismiss) private var dismiss
 
     private var device: String { OnDevicePairing.deviceKind }
 
     var body: some View {
-        NavigationView {
-            Group {
-                if let step = step { stepView(step) } else { choose }
-            }
+        NavigationStack(path: $path) {
+            choose
+                .huskDestination(for: Step.self) { step in
+                    switch step {
+                    case .pairOnDevice: pairOnDevice
+                    case .importFile: importFile
+                    case .connect: connect
+                    case .enable: enable
+                    case .stikDebug: stikDebug
+                    case .trollStore: trollStore
+                    case .jailbreak: jailbreak
+                    }
+                }
         }
-        .accentColor(Theme.accent)
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .data]) { result in
-            switch result {
-            case .success(let url): jit.importPairingFile(url)
-            case .failure(let failure):
-                HuskLog.log("jit", "pairing import failed: \(failure.localizedDescription)")
-            }
-        }
+        .tint(Theme.accent)
         .onAppear {
             jit.refreshPairingStatus()
             pairing.reset()
             // A failed enable from the Library lands on the step that can fix it.
             if jit.error != nil, jit.hasPairing, jit.resolvedMethod == .builtIn {
-                step = .enable
+                path = [.enable]
             }
             HuskLog.log("ui", "JIT walkthrough opened")
         }
@@ -53,21 +48,20 @@ struct JITSetupFlow: View {
         .onDisappear { jit.showSetup = false }
     }
 
-    private func close() {
-        jit.showSetup = false
-        huskPM.wrappedValue.dismiss()
+    /// Husk's own file picker, presented from whatever is in front. SwiftUI's
+    /// importer goes quiet when its host is rebuilt, and a pairing file that cannot
+    /// be chosen leaves JIT unset-up with nothing to show for the tap.
+    private func choosePairingFile() {
+        HuskFilePicker.present(types: [.propertyList, .data], multiple: false, asCopy: true) { urls in
+            guard let url = urls.first else { return }
+            HuskLog.log("jit", "pairing file chosen: \(url.lastPathComponent)")
+            jit.importPairingFile(url)
+        }
     }
 
-    @ViewBuilder private func stepView(_ step: Step) -> some View {
-        switch step {
-        case .pairOnDevice: pairOnDevice
-        case .importFile: importFile
-        case .connect: connect
-        case .enable: enable
-        case .stikDebug: stikDebug
-        case .trollStore: trollStore
-        case .jailbreak: jailbreak
-        }
+    private func close() {
+        jit.showSetup = false
+        dismiss()
     }
 
     // MARK: Choose
@@ -83,28 +77,28 @@ struct JITSetupFlow: View {
                         : jit.pairingSource == .onDevice ? "Paired on this \(device)."
                         : "No computer needed. Pairs from Settings in a minute."),
                     done: jit.pairingSource == .onDevice,
-                    enabled: builtIn == nil && OnDevicePairing.isSupported) { step = .pairOnDevice }
+                    enabled: builtIn == nil && OnDevicePairing.isSupported) { path.append(.pairOnDevice) }
                 way("Use a pairing file", symbol: "doc.badge.plus",
                     detail: builtIn ?? (jit.pairingSource == .imported ? "Pairing file imported."
                         : "Import a pairing file made on a computer."),
                     done: jit.pairingSource == .imported,
-                    enabled: builtIn == nil) { step = .importFile }
+                    enabled: builtIn == nil) { path.append(.importFile) }
                 way("Use StikDebug", symbol: "ant",
                     detail: JITBootstrap.isStikDebugInstalled ? "StikDebug is installed."
                         : "Enable JIT through the StikDebug app.",
-                    done: jit.method == .stikDebug) { step = .stikDebug }
+                    done: jit.method == .stikDebug) { path.append(.stikDebug) }
                 way("Use TrollStore", symbol: "sparkles",
                     detail: JITBootstrap.isTrollStoreInstalled ? "TrollStore is installed."
                         : "For a Husk installed through TrollStore.",
-                    done: jit.method == .trollStore) { step = .trollStore }
+                    done: jit.method == .trollStore) { path.append(.trollStore) }
                 way("Use a jailbreak", symbol: "lock.open",
                     detail: JITBootstrap.debuggedAtLaunch ? "JIT was already on when Husk opened."
                         : JITBootstrap.isJailbroken ? "A jailbreak was found. Turn on Allow JIT in Apps."
                         : "Dopamine can give every app JIT with one setting.",
-                    done: jit.method == .jailbreak || JITBootstrap.debuggedAtLaunch) { step = .jailbreak }
+                    done: jit.method == .jailbreak || JITBootstrap.debuggedAtLaunch) { path.append(.jailbreak) }
             }
             if jit.hasPairing && HuskBuiltInJIT.isAvailable {
-                Button { step = .connect } label: {
+                Button { path.append(.connect) } label: {
                     Label("Continue with the current pairing", systemImage: "arrow.right")
                         .font(.system(size: 14, weight: .semibold))
                 }
@@ -113,7 +107,7 @@ struct JITSetupFlow: View {
         } actions: {
             Button("Not now") { close() }
                 .font(.system(size: 15, weight: .medium))
-                .foregroundColor(Theme.textDim)
+                .foregroundStyle(Theme.textDim)
         }
     }
 
@@ -123,19 +117,19 @@ struct JITSetupFlow: View {
             HStack(spacing: 14) {
                 Image(systemName: symbol)
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(Theme.accent)
+                    .foregroundStyle(Theme.accent)
                     .frame(width: 34, height: 34)
-                    .huskBackground(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 16, weight: .semibold)).foregroundColor(Theme.text)
-                    Text(detail).font(.system(size: 13)).foregroundColor(Theme.textDim)
+                    Text(title).font(.system(size: 16, weight: .semibold)).foregroundStyle(Theme.text)
+                    Text(detail).font(.system(size: 13)).foregroundStyle(Theme.textDim)
                         .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.leading)
                 }
                 Spacer(minLength: 8)
                 Image(systemName: done ? "checkmark.circle.fill" : "chevron.right")
                     .font(.system(size: done ? 18 : 13, weight: .semibold))
-                    .foregroundColor(done ? .green : Theme.textDim.opacity(0.7))
+                    .foregroundStyle(done ? .green : Theme.textDim.opacity(0.7))
             }
             .padding(14)
             .contentShape(Rectangle())
@@ -178,11 +172,11 @@ struct JITSetupFlow: View {
                 }
                 .buttonStyle(PrimaryButtonStyle())
             case .waiting, .pin:
-Button("Cancel pairing") { pairing.cancel() }
+                Button("Cancel pairing", role: .cancel) { pairing.cancel() }
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(Theme.textDim)
+                    .foregroundStyle(Theme.textDim)
             case .paired:
-                Button("Continue") { step = .connect }
+                Button("Continue") { path.append(.connect) }
                     .buttonStyle(PrimaryButtonStyle())
             }
         }
@@ -195,9 +189,9 @@ Button("Cancel pairing") { pairing.cancel() }
         case .waiting:
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    ProgressView().accentColor(Theme.accent)
+                    ProgressView().tint(Theme.accent)
                     Text("Waiting for your \(device)…").font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(Theme.text)
+                        .foregroundStyle(Theme.text)
                 }
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -206,7 +200,7 @@ Button("Cancel pairing") { pairing.cancel() }
                 if pairing.backgroundLimited {
                     Text("This installation can only wait about 30 seconds in the background, "
                        + "so go to Settings straight away.")
-                        .font(.system(size: 13)).foregroundColor(.orange)
+                        .font(.system(size: 13)).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -215,9 +209,10 @@ Button("Cancel pairing") { pairing.cancel() }
         case .pin(let pin):
             VStack(spacing: 8) {
                 Text("Enter this code on your \(device)").font(.system(size: 14))
-                    .foregroundColor(Theme.textDim)
+                    .foregroundStyle(Theme.textDim)
                 Text(pin).font(.system(size: 40, weight: .bold, design: .monospaced)).tracking(6)
-                    .foregroundColor(Theme.text)
+                    .foregroundStyle(Theme.text)
+                    .textSelection(.enabled)
                     .accessibilityLabel("Pairing code \(pin.map(String.init).joined(separator: " "))")
             }
             .frame(maxWidth: .infinity)
@@ -245,15 +240,15 @@ Button("Cancel pairing") { pairing.cancel() }
             .padding(16).huskCard()
             Label("The pairing file stays in Husk's Documents folder and is only sent to Husk's own helper.",
                   systemImage: "lock.fill")
-                .font(.system(size: 13)).foregroundColor(Theme.textDim)
+                .font(.system(size: 13)).foregroundStyle(Theme.textDim)
             if let error = jit.error { outcome(error, ok: false) }
         } actions: {
             if jit.pairingSource == .imported {
-                Button("Continue") { step = .connect }.buttonStyle(PrimaryButtonStyle())
-                Button("Choose another file") { importing = true }
+                Button("Continue") { path.append(.connect) }.buttonStyle(PrimaryButtonStyle())
+                Button("Choose another file") { choosePairingFile() }
                     .font(.system(size: 15, weight: .medium))
             } else {
-                Button { importing = true } label: { Label("Choose pairing file", systemImage: "folder") }
+                Button { choosePairingFile() } label: { Label("Choose pairing file", systemImage: "folder") }
                     .buttonStyle(PrimaryButtonStyle())
             }
         }
@@ -275,7 +270,7 @@ Button("Cancel pairing") { pairing.cancel() }
         } actions: {
             Button(LocalDevVPN.actionTitle) { LocalDevVPN.open() }
                 .buttonStyle(PrimaryButtonStyle())
-            Button("It's connected") { step = .enable }
+            Button("It's connected") { path.append(.enable) }
                 .font(.system(size: 15, weight: .medium))
         }
     }
@@ -297,8 +292,8 @@ Button("Cancel pairing") { pairing.cancel() }
 
             if jit.busy {
                 HStack(spacing: 11) {
-                    ProgressView().accentColor(Theme.accent)
-                    Text(jit.status ?? "Working…").font(.system(size: 14)).foregroundColor(Theme.text)
+                    ProgressView().tint(Theme.accent)
+                    Text(jit.status ?? "Working…").font(.system(size: 14)).foregroundStyle(Theme.text)
                     Spacer(minLength: 0)
                 }
                 .padding(16).huskCard(high: true)
@@ -309,7 +304,7 @@ Button("Cancel pairing") { pairing.cancel() }
                     outcome(error, ok: false)
                     if jit.connectionProblem == .pairing {
                         Button(OnDevicePairing.isSupported ? "Pair again" : "Import a new pairing file") {
-                            step = (OnDevicePairing.isSupported ? .pairOnDevice : .importFile)
+                            path = [OnDevicePairing.isSupported ? .pairOnDevice : .importFile]
                         }
                         .font(.system(size: 14, weight: .semibold))
                     }
@@ -323,8 +318,7 @@ Button("Cancel pairing") { pairing.cancel() }
             }
 
             if !attached {
-Button("Reset Developer Disk Image") { jit.resetDDI() }
-                .foregroundColor(Color.red)
+                Button("Reset Developer Disk Image", role: .destructive) { jit.resetDDI() }
                     .font(.system(size: 13, weight: .medium))
                     .disabled(jit.busy)
                     .padding(.top, 4)
@@ -378,16 +372,14 @@ Button("Reset Developer Disk Image") { jit.resetDDI() }
                 point(1, "Install Husk.ipa through TrollStore, on an iOS version TrollStore supports. It carries the "
                        + "entitlements TrollStore keeps, so the same file works there and in a sideloader.",
                       done: JITBootstrap.isInstalledWithTrollStore)
-                point(2, "In TrollStore's Settings, turn on URL Scheme. TrollStore ignores enable-jit requests without it.",
-                      done: JITBootstrap.isTrollStoreInstalled)
+                point(2, "In TrollStore's Settings, turn on URL Scheme. TrollStore ignores enable-jit requests without it.")
                 point(3, "Whenever Android or a game starts, Husk asks TrollStore to enable JIT. TrollStore opens Husk, "
                        + "attaches to it for a moment and lets go, which leaves it allowed to run code it wrote.")
             }
             .padding(16).huskCard()
             if !JITBootstrap.isTrollStoreInstalled {
-                Label("TrollStore was not found on this \(device). Husk can only use it once it is installed "
-                    + "and Husk was installed through it.", systemImage: "info.circle")
-                    .font(.system(size: 13)).foregroundColor(Theme.textDim)
+                Label("TrollStore was not found on this \(device). It installs on iOS 14.0 to 17.0.", systemImage: "info.circle")
+                    .font(.system(size: 13)).foregroundStyle(Theme.textDim)
                     .fixedSize(horizontal: false, vertical: true)
             }
         } actions: {
@@ -415,10 +407,10 @@ Button("Reset Developer Disk Image") { jit.resetDDI() }
             .padding(16).huskCard()
             if JITBootstrap.debuggedAtLaunch {
                 Label("Husk was marked as debugged when it opened, so JIT is on.", systemImage: "checkmark.circle.fill")
-                    .font(.system(size: 13)).foregroundColor(.green)
+                    .font(.system(size: 13)).foregroundStyle(.green)
             } else if !JITBootstrap.isJailbroken {
                 Label("No jailbreak was found on this \(device).", systemImage: "info.circle")
-                    .font(.system(size: 13)).foregroundColor(Theme.textDim)
+                    .font(.system(size: 13)).foregroundStyle(Theme.textDim)
             }
         } actions: {
             Button("Use the jailbreak") {
@@ -442,34 +434,24 @@ Button("Reset Developer Disk Image") { jit.resetDDI() }
                 VStack(alignment: .leading, spacing: 16) {
                     Image(systemName: symbol)
                         .font(.system(size: 26, weight: .semibold))
-                        .foregroundColor(Theme.accent)
+                        .foregroundStyle(Theme.accent)
                         .frame(width: 56, height: 56)
-                        .huskBackground(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    Text(title).font(.system(size: 28, weight: .semibold)).foregroundColor(Theme.text)
-                    Text(subtitle).font(.system(size: 15)).foregroundColor(Theme.textDim)
+                        .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    Text(title).font(.system(size: 28, weight: .semibold)).foregroundStyle(Theme.text)
+                    Text(subtitle).font(.system(size: 15)).foregroundStyle(Theme.textDim)
                         .fixedSize(horizontal: false, vertical: true)
                     content()
                 }
-                // safeAreaInset is iOS 15. The action bar is overlaid at the
-                // bottom edge instead, and the ScrollView carries the padding
-                // safeAreaInset would have measured for it: 24pt of slack plus
-                // roughly the 92pt the bar itself occupies (16 of padding plus
-                // a 44pt button and 12 of spacing).
-                .padding(.horizontal, 22).padding(.top, 8).padding(.bottom, 116)
+                .padding(.horizontal, 22).padding(.top, 8).padding(.bottom, 24)
             }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 12) { actions() }
                 .padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 16)
                 .background(Theme.backdrop)
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            // `choose` is the root of the stack and has nothing to go back to;
-            // `step != nil` is exactly the case that used to be a push.
-            ToolbarItem(placement: .cancellationAction) {
-                if step != nil {
-                    Button("Back") { step = nil }
-                }
-            }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Close") { close() }
             }
@@ -481,15 +463,15 @@ Button("Reset Developer Disk Image") { jit.resetDDI() }
             ZStack {
                 Circle().fill(done ? Color.green.opacity(0.18) : Theme.accentSoft)
                 if done {
-                    Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundColor(.green)
+                    Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.green)
                 } else {
-                    Text("\(number)").font(.system(size: 13, weight: .bold)).foregroundColor(Theme.accent)
+                    Text("\(number)").font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.accent)
                 }
             }
             .frame(width: 26, height: 26)
             Text(.init(text))
                 .font(.system(size: 15))
-                .foregroundColor(Theme.text)
+                .foregroundStyle(Theme.text)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
@@ -498,7 +480,7 @@ Button("Reset Developer Disk Image") { jit.resetDDI() }
     private func outcome(_ text: String, ok: Bool) -> some View {
         Label(text, systemImage: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
             .font(.system(size: 14, weight: .medium))
-            .foregroundColor(ok ? .green : .red)
+            .foregroundStyle(ok ? .green : .red)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14).huskCard()

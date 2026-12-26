@@ -29,7 +29,7 @@ enum PlayDevice {
     static let screenHeight = 2400
     static let screenDensity = 420
     static let glEsVersion = 0x0003_0002                 // OpenGL ES 3.2
-    static let platforms = ["arm64-v8a"]
+    static let platforms = ["arm64-v8a", "armeabi-v7a", "armeabi"]
     static let simOperator = "310260"
     static let cellOperator = "310260"
 
@@ -37,9 +37,12 @@ enum PlayDevice {
         let id = Locale.current.identifier.replacingOccurrences(of: "-", with: "_")
         return id.contains("_") ? id : "en_US"
     }
-    // `Locale.region` is iOS 16. `countryCode` off NSLocale is the same two-letter
-    // code and is available everywhere.
-    static var country: String { ((Locale.current as NSLocale).countryCode ?? "US").lowercased() }
+    /// The two-letter region, from the API each OS version has (this file also builds into tools/playdl on the Mac).
+    static var regionCode: String? {
+        if #available(iOS 16, macOS 13, *) { return Locale.current.region?.identifier }
+        return Locale.current.regionCode
+    }
+    static var country: String { (PlayDevice.regionCode ?? "US").lowercased() }
 
     static let sharedLibraries = [
         "android.ext.shared", "android.hidl.base-V1.0-java", "android.hidl.manager-V1.0-java", "android.net.ipsec.ike",

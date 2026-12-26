@@ -98,8 +98,14 @@ EOF
 
 CROSS_IOS="$HUSK_ROOT/build/ios-arm64/cross-ios.meson"
 CROSS_DARWIN="$HUSK_ROOT/build/ios-arm64/cross-darwin.meson"
+# build_gpu_ios.sh reads this name, because virglrenderer gates its Metal backend
+# on host_machine.system() == 'darwin'. It is the same file as cross-darwin.meson
+# -- which the meson stages above use -- under the name the GPU script asks for,
+# and ci_build.sh used to copy it into place by hand.
+CROSS_IOS_DARWIN="$HUSK_ROOT/build/ios-arm64/cross-ios-darwin.meson"
 gen_cross "$CROSS_IOS" ios
 gen_cross "$CROSS_DARWIN" darwin
+gen_cross "$CROSS_IOS_DARWIN" darwin
 
 # ---------------------------------------------------------------- autotools
 build_autotools() {
@@ -160,6 +166,15 @@ stage_qemu() {
     local log="$LOGS/qemu.log"
     done_stage qemu && { echo "[skip] qemu"; return 0; }
     apply_patch qemu-10.0.12-utm qemu-10.0.12-utm.patch
+    # QEMU's configure writes a cross file whose host is darwin/aarch64, the
+    # same as an Apple Silicon build machine, so Meson assumes it can run the
+    # iOS sanity-check binary. Newer macOS/Xcode refuse to launch it and setup
+    # dies with "Executables created by c compiler ... are not runnable".
+    # QEMU's meson.build never calls cc.run(), so declare that target
+    # binaries need a wrapper and Meson skips running them.
+    grep -q 'needs_exe_wrapper = true' "$dir/configure" || \
+        sed -i '' 's|^  echo "\[properties\]" >> \$cross$|&\
+  echo "needs_exe_wrapper = true" >> $cross|' "$dir/configure"
     banner "building qemu (this is the long one)"
     rm -rf "$dir/_husk_build"; mkdir -p "$dir/_husk_build"
     ( cd "$dir/_husk_build" \

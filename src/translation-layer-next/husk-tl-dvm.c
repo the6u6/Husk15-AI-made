@@ -14,6 +14,7 @@
 
 #include "husk-tl-bionic.h"
 #include "husk-tl-internal.h"
+#include "husk-tl-arm32.h"
 #include "husk-tl-ld.h"
 
 int g_dvm_trace;
@@ -146,7 +147,7 @@ static bool dex_add(const uint8_t *b, size_t size, const char *label)
 /* Every classes*.dex in a jar/APK, or a plain .dex file. The data is kept for the life of the process. */
 /* Every jar and APK on the class path, for VMClassLoader.getBootClassPathEntries: libcore serves classpath resources
    (Class.getResourceAsStream) from these, as Android's boot class loader does from its jars. */
-static char *g_cp[64]; static int g_ncp;
+static char *g_cp[64]; static int g_ncp, g_nboot_cp;
 int tl_dvm_class_path(const char **out, int max) { int n = g_ncp < max ? g_ncp : max; for (int i = 0; i < n; i++) out[i] = g_cp[i]; return n; }
 static bool open_path(const char *path)
 {
@@ -163,7 +164,7 @@ static bool open_path(const char *path)
     }
     tl_zip z; char err[160];
     if (!tl_zip_open(&z, path, err, sizeof(err))) { tl_log_line("dvm: %s: %s", path, err); return false; }
-    bool any = false;
+    bool any = false, mapped = false;
     for (int i = 1; i < 100; i++) {
         char name[32];
         if (i == 1) snprintf(name, sizeof(name), "classes.dex"); else snprintf(name, sizeof(name), "classes%d.dex", i);
@@ -171,15 +172,18 @@ static bool open_path(const char *path)
         if (!e) break;
         const uint8_t *data; size_t len; bool owned;
         if (!tl_zip_data(&z, e, (size_t)1 << 30, &data, &len, &owned, err, sizeof(err))) continue;
-        uint8_t *copy = malloc(len);
-        memcpy(copy, data, len);
-        if (owned) free((void *)data);
+        /* A boot jar's stored dex (framework.jar's are 44 MB) is read where the jar is mapped: clean pages the system can drop,
+           not a copy that counts against the phone's memory limit. Boot dexes live as long as the process; the app's are
+           copied, since dropping an app frees them. */
+        const uint8_t *copy;
+        if (!owned && g_nboot_dex < 0) { copy = data; mapped = true; }
+        else { uint8_t *c = malloc(len); memcpy(c, data, len); if (owned) free((void *)data); copy = c; }
         char label[96];
         const char *slash = strrchr(path, '/');
         snprintf(label, sizeof(label), "%s!%s", slash ? slash + 1 : path, name);
         any |= dex_add(copy, len, label);
     }
-    tl_zip_close(&z);
+    if (!mapped) tl_zip_close(&z);          /* else the mapping stays: the dexes above point into it */
     return any;
 }
 
@@ -329,6 +333,24 @@ static tl_jclass *class_for_desc(const char *desc)
     tl_jclass *jc = dvm_class_named(name);
     return jc ? jc : tl_jni_class(name);        /* not defined anywhere: a framework class Husk may implement */
 }
+
+/*
+ * A class no DEX file defines (the app's, the framework's, libcore's) and Husk's C side does not implement either, outside the
+ * platform's packages: the app names a class it does not ship, and ART says NoClassDefFoundError when the code reaches it. Libraries
+ * probe for optional parts that way (slf4j looks for a binding, StaticLoggerBinder, and falls back to a no-op logger without one);
+ * a stand-in whose methods return zero tells them the part is there, and they fail on its null answers instead.
+ */
+static bool class_missing(tl_jclass *jc)
+{
+    if (!jc || jc->in_dex || dvm_class_of(jc) || jc->name[0] == '[') return false;
+    static const char *const platform[] = { "android/", "java/", "javax/", "dalvik/", "com/android/", "libcore/", "sun/", "org/apache/http/",
+                                            "org/json/", "org/xml/", "org/w3c/", "org/xmlpull/", "org/ccil/", "junit/", "husk/", NULL };
+    for (int i = 0; platform[i]; i++) if (!strncmp(jc->name, platform[i], strlen(platform[i]))) return false;
+    if (!strchr(jc->name, '/')) return false;                                   /* primitives, the default package */
+    return !tl_jni_class_known(jc);
+}
+
+static bool throw_missing(tl_jclass *jc) { return dvm_throw("java/lang/NoClassDefFoundError", "Failed resolution of: L%s;", jc->name); }
 
 static tl_jclass *resolve_type(dvm_dex *d, uint32_t idx)
 {
@@ -1074,9 +1096,14 @@ static void mangle(const char *s, char *out, size_t n, bool sig)
     out[k] = 0;
 }
 
+unsigned tl_jni_natives_generation(void);
 static void *find_jni(dvm_method *m)
 {
-    if (m->jni_looked) return m->jni;
+    /* cached until the next RegisterNatives: Dex2C-protected apps register a class's natives from its <clinit>, which can come after
+       a first lookup (#152, #174); and a miss is never final */
+    unsigned gen = tl_jni_natives_generation();
+    if (m->jni_looked && m->jni && m->jni_gen == gen) return m->jni;
+    m->jni_gen = gen;
     void *fn = tl_jni_native(m->cls->name, m->name, m->sig);
     if (!fn) {
         char cls[400], nm[200], sg[400], sym[1100];
@@ -1090,6 +1117,8 @@ static void *find_jni(dvm_method *m)
             fn = tl_ld_sym(NULL, sym);
         }
     }
+    if (!fn && !m->jni_looked)
+        tl_log_line("dvm: no native found for %s.%s%s (registrations so far: %u)", m->cls->name, m->name, m->sig, gen);
     m->jni = fn;
     m->jni_looked = true;
     return fn;
@@ -1134,12 +1163,30 @@ __asm__(
     "  ldp x29, x30, [sp], #32\n"
     "  ret\n");
 
+/* Platform natives AOSP's jars declare: a missing one is a no-op (zero), so a manager still constructs. An app's own library
+ * that failed to load still throws, which is the signal the app is written for. */
+static bool native_platform_ok_to_stub(const char *n)
+{
+    if (!n) return false;
+    return strncmp(n, "android/", 8) == 0 || strncmp(n, "com/android/", 12) == 0
+        || strncmp(n, "com/google/android/", 19) == 0 || strncmp(n, "dalvik/system/", 14) == 0
+        || strncmp(n, "libcore/", 8) == 0;
+}
+
 static bool call_native(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
 {
     if (m->intrinsic) return m->intrinsic(self, params, ret);
     void *fn = find_jni(m);
-    if (!fn) return dvm_throw("java/lang/UnsatisfiedLinkError", "No implementation found for %s.%s%s", m->cls->name, m->name, m->sig);
+    if (!fn) {
+        if (native_platform_ok_to_stub(m->cls->name)) {
+            tl_log_line("dvm: missing native %s.%s%s (zero)", m->cls->name, m->name, m->sig);
+            if (ret) memset(ret, 0, sizeof(*ret));
+            return true;
+        }
+        return dvm_throw("java/lang/UnsatisfiedLinkError", "No implementation found for %s.%s%s", m->cls->name, m->name, m->sig);
+    }
     if (g_dvm_trace >= 2) tl_log_line("dvm: jni %s.%s%s", m->cls->name, m->name, m->sig);
+    if (tl_a32_is_fn(fn)) return tl_a32_jni_native(fn, m, self, params, ret);
     int64_t gp[8]; double fp[8]; int64_t stk[256];
     int ng = 0, nf = 0, ns = 0;
     memset(gp, 0, sizeof(gp)); memset(fp, 0, sizeof(fp));
@@ -1195,6 +1242,7 @@ typedef struct mref {
     int nparams;
     dvm_method *dm;                 /* resolved in an interpreted class */
     tl_jmeth *hm;                   /* or Husk's own */
+    bool missing;                   /* or its class exists nowhere (class_missing) */
 } mref;
 
 static mref *resolve_mref(dvm_dex *d, uint32_t idx, bool is_static)
@@ -1210,7 +1258,8 @@ static mref *resolve_mref(dvm_dex *d, uint32_t idx, bool is_static)
     { char sg[8192], sh[300]; proto_sig(d, rd16(mi + 2), sg, sizeof(sg), sh, sizeof(sh), &r->nparams); r->sig = strdup(sg); r->shorty = strdup(sh); }
     dvm_class *c = dvm_class_of(r->cls);
     if (c) r->dm = dvm_find_method(c, r->name, r->sig, is_static);
-    if (!r->dm && !c) r->hm = tl_jni_method(r->cls, r->name, r->sig, is_static);
+    r->missing = !c && class_missing(r->cls);
+    if (!r->dm && !c && !r->missing) r->hm = tl_jni_method(r->cls, r->name, r->sig, is_static);
     if (!r->dm && c && !r->hm) {
         /* an interpreted class whose framework superclass declares it */
         for (tl_jclass *k = r->cls; k; k = k->super) if (!dvm_class_of(k)) { r->hm = tl_jni_method(k, r->name, r->sig, is_static); break; }
@@ -1223,7 +1272,7 @@ static mref *resolve_mref(dvm_dex *d, uint32_t idx, bool is_static)
 
 /* ---- fields */
 
-typedef struct fref { dvm_field *df; tl_jfield *hf; tl_jclass *cls; char type; } fref;
+typedef struct fref { dvm_field *df; tl_jfield *hf; tl_jclass *cls; char type; bool missing; } fref;
 
 static fref *resolve_fref(dvm_dex *d, uint32_t idx, bool is_static)
 {
@@ -1236,7 +1285,8 @@ static fref *resolve_fref(dvm_dex *d, uint32_t idx, bool is_static)
     r->type = type[0] == '[' ? 'L' : type[0];
     dvm_class *c = dvm_class_of(cls);
     if (c) r->df = dvm_find_field(c, name, is_static);
-    if (!r->df) r->hf = tl_jni_field(cls, name, type, is_static);
+    r->missing = !c && class_missing(cls);
+    if (!r->df && !r->missing) r->hf = tl_jni_field(cls, name, type, is_static);
     r->cls = r->df ? r->df->cls->jc : cls;
     pthread_mutex_lock(&g_lock);
     if (!d->fcache[idx]) __atomic_store_n(&d->fcache[idx], (dvm_field *)r, __ATOMIC_RELEASE); else { free(r); r = (fref *)d->fcache[idx]; }
@@ -1290,12 +1340,16 @@ static inline void WL(uint64_t *r, int n, jobj *o)
     r[n] = (uint64_t)(uintptr_t)o;
 }
 extern _Thread_local uint32_t t_pcs[8192];
+/* Whether a class name's first byte can start one: printable ASCII, or the lead byte of a UTF-8 sequence (obfuscators name
+ * classes with characters like U+3007 '〇': CamScanner's Kotlin code). */
+static inline bool name_start_ok(unsigned char ch) { return (ch > 0x20 && ch < 0x7f) || (ch >= 0xc2 && ch <= 0xf4); }
+
 static void check_ref(jobj *o, int n)
 {
     if (g_dvm_check < 0) { g_dvm_check = getenv("TL_DVM_CHECK") ? 1 : 0; if (!g_dvm_check) return; }
     uintptr_t p = (uintptr_t)o;
     bool ok = (p & 7) == 0 && p > 0x100000 && o->kind <= TL_K_OBJ_ARRAY && (o->kind == TL_K_CLASS || ((uintptr_t)o->cls & 7) == 0);
-    if (ok && o->kind != TL_K_CLASS && o->cls) { unsigned char ch = (unsigned char)o->cls->name[0]; ok = ch > 0x20 && ch < 0x7f; }
+    if (ok && o->kind != TL_K_CLASS && o->cls) ok = name_start_ok((unsigned char)o->cls->name[0]);
     if (ok) return;
     dvm_method *m = t_depth > 0 && t_depth <= 8192 ? t_frames[t_depth - 1] : NULL;
     uint32_t pc = t_depth > 0 && t_depth <= 8192 ? t_pcs[t_depth - 1] : 0;
@@ -1350,6 +1404,7 @@ static bool invoke_regs(dvm_method *caller, int kind, uint32_t midx, int count, 
     dvm_dex *d = caller->cls->dex;
     bool is_static = kind == 3;
     mref *r = resolve_mref(d, midx, is_static);
+    if (r->missing) return throw_missing(r->cls);
     uint16_t areg[256];
     for (int i = 0; i < count && i < 256; i++) areg[i] = range ? (uint16_t)(first + i) : argregs[i];
     int ai = 0;
@@ -1359,7 +1414,7 @@ static bool invoke_regs(dvm_method *caller, int kind, uint32_t midx, int count, 
         if (!self) return dvm_throw("java/lang/NullPointerException", "Attempt to invoke %s method '%s.%s%s' on a null object reference",
                                      kind == 4 ? "interface" : "virtual", r->cls->name, r->name, r->sig);
         /* not an object at all (a bug elsewhere put something else in the register): say where, rather than crash on it */
-        if (self->kind > TL_K_OBJ_ARRAY || (self->kind != TL_K_CLASS && self->cls && (((uintptr_t)self->cls & 7) || (unsigned char)self->cls->name[0] <= 0x20 || (unsigned char)self->cls->name[0] >= 0x7f))) {
+        if (self->kind > TL_K_OBJ_ARRAY || (self->kind != TL_K_CLASS && self->cls && (((uintptr_t)self->cls & 7) || !name_start_ok((unsigned char)self->cls->name[0])))) {
             tl_log_line("dvm: register v%u of %s.%s holds %p, not an object (kind %u, class %p \"%.40s\"), for %s.%s%s", areg[0], caller->cls->name, caller->name,
                         (void *)self, self->kind, (void *)self->cls, self->cls && !((uintptr_t)self->cls & 7) ? self->cls->name : "?", r->cls->name, r->name, r->sig);
             return dvm_throw("java/lang/InternalError", "not an object in v%u for %s.%s", areg[0], r->cls->name, r->name);
@@ -1640,6 +1695,7 @@ dispatch:;
     case 0x22: {                                                   /* new-instance */
         tl_jclass *c = resolve_type(dex, FETCH(1));
         dvm_class *dc = dvm_class_of(c);
+        if (!dc && class_missing(c)) { throw_missing(c); goto exception; }
         if (dc && !dvm_ensure_init(dc)) goto exception;
         jobj *o = dvm_new_object(c);
         if (dc) dvm_slots(o);
@@ -1649,7 +1705,15 @@ dispatch:;
     case 0x23: {                                                   /* new-array */
         int32_t n = RI(regs, B4);
         THROW_IF(n < 0 && !dvm_throw("java/lang/NegativeArraySizeException", "%d", n));
-        WL(regs, A4, new_array(resolve_type(dex, FETCH(1)), n));
+        tl_jclass *ac = resolve_type(dex, FETCH(1));
+        /* ART throws OutOfMemoryError past the heap's growth limit; apps that probe how much they may allocate (RoboZZle
+         * doubles a byte[] until it does) otherwise grow the size until it turns negative. */
+        char t = ac->name[1];
+        uint64_t esz = t == 'Z' || t == 'B' ? 1 : t == 'C' || t == 'S' ? 2 : t == 'I' || t == 'F' ? 4 : 8;
+        THROW_IF((uint64_t)n * esz > (256ull << 20) &&
+                 !dvm_throw("java/lang/OutOfMemoryError", "Failed to allocate a %llu byte allocation with 0 free bytes",
+                            (unsigned long long)((uint64_t)n * esz)));
+        WL(regs, A4, new_array(ac, n));
         NEXT(2);
     }
     case 0x24: case 0x25: {                                        /* filled-new-array(/range) */
@@ -1795,6 +1859,7 @@ dispatch:;
     case 0x60: case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66:     /* sget* */
     case 0x67: case 0x68: case 0x69: case 0x6a: case 0x6b: case 0x6c: case 0x6d: {   /* sput* */
         fref *f = resolve_fref(dex, FETCH(1), true);
+        if (f->missing) { throw_missing(f->cls); goto exception; }
         bool put = (w & 0xFF) >= 0x67;
         jvalue *slot;
         if (f->df) {
@@ -1985,10 +2050,19 @@ static bool hook_attach(tl_jclass *jc)
     if (ok && !strcmp(jc->name, "java/lang/String")) g_string_class = jc;
     return ok;
 }
+static bool hook_ensure_init(tl_jclass *jc)
+{
+    dvm_class *c = dvm_class_of(jc);
+    return !c || dvm_ensure_init(c);
+}
 static void *hook_find_method(tl_jclass *jc, const char *name, const char *sig, bool is_static)
 {
     dvm_class *c = dvm_class_of(jc);
-    return c ? dvm_find_method(c, name, sig, is_static) : NULL;
+    dvm_method *m = c ? dvm_find_method(c, name, sig, is_static) : NULL;
+    /* ART's GetMethodID and GetStaticMethodID initialise the class: React Native's natives make a ReadableNativeArray with
+       NewObject, and the class's initialiser is what loads the library that registers its natives */
+    if (m) dvm_ensure_init(c);
+    return m;
 }
 static jvalue hook_invoke(void *method, jobj *self, bool nonvirtual, const jvalue *args)
 {
@@ -2008,13 +2082,14 @@ static bool hook_find_field(tl_jclass *jc, const char *name, const char *sig, bo
     dvm_class *c = dvm_class_of(jc);
     dvm_field *f = c ? dvm_find_field(c, name, is_static) : NULL;
     if (!f) return false;
+    dvm_ensure_init(c);           /* GetFieldID too, as on ART */
     if (is_static) dvm_ensure_init(f->cls);
     *decl = f->cls->jc; *slot = f->slot;
     return true;
 }
 static uint32_t hook_slots(tl_jclass *jc) { dvm_class *c = dvm_class_of(jc); return c ? c->nslots : 0; }
 
-static const tl_dvm_hooks k_hooks = { hook_attach, hook_find_method, hook_invoke, hook_find_field, hook_slots };
+static const tl_dvm_hooks k_hooks = { hook_attach, hook_ensure_init, hook_find_method, hook_invoke, hook_find_field, hook_slots };
 
 static bool g_running;
 
@@ -2046,9 +2121,12 @@ bool tl_dvm_start(const char *const *boot, int nboot)
     g_class_class = tl_jni_class("java/lang/Class");
     tl_jni_class("java/lang/Object");
     g_nboot_dex = g_ndex;
+    g_nboot_cp = g_ncp;
     g_string_class = tl_jni_class("java/lang/String");
     return true;
 }
+
+bool tl_dvm_defines_class(const char *jni_name) { return jni_name && cdef_find(jni_name) != NULL; }
 
 bool tl_dvm_add_apk(const char *apk) { return open_path(apk); }
 
@@ -2083,7 +2161,7 @@ static void loader_for(tl_jclass *jc) { if (jc->mirror && jc->mirror->fields) dv
 void dvm_set_app_loader(jobj *loader);
 void dvm_set_app_loader(jobj *loader)
 {
-    if (!loader) return;
+    if (!loader) { g_app_loader = NULL; return; }
     loader->refs = 1u << 30;
     g_app_loader = loader;
     tl_jni_each_declared(loader_for);
@@ -2095,6 +2173,51 @@ void dvm_set_app_loader(jobj *loader)
 static struct { char *path; int first, count; } g_opened[256];
 static int g_nopened;
 static pthread_mutex_t g_open_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool boot_dex(dvm_dex *d)
+{
+    if (!d || g_nboot_dex < 0) return true;
+    for (int i = 0; i < g_nboot_dex; i++) if (g_dex[i] == d) return true;
+    return false;
+}
+static bool forget_app_class(tl_jclass *jc, void *user)
+{
+    (void)user;
+    dvm_class *c = dvm_class_of(jc);
+    return c && c->dex && !boot_dex(c->dex);
+}
+void tl_dvm_drop_app(void)
+{
+    if (!g_running || g_nboot_dex < 0) return;
+    tl_jni_forget_if(forget_app_class, NULL);
+    for (int b = 0; b < CBUCKETS; b++) {
+        cdef **pp = &g_cdefs[b];
+        while (*pp) {
+            if ((*pp)->dex && !boot_dex((*pp)->dex)) {
+                cdef *c = *pp; *pp = c->next; free((void *)c->name); free(c);
+            } else pp = &(*pp)->next;
+        }
+    }
+    for (int i = g_nboot_dex; i < g_ndex; i++) {
+        dvm_dex *d = g_dex[i];
+        if (!d) continue;
+        free(d->mcache); free(d->fcache); free(d->tcache); free(d->scache);
+        free((void *)d->b); free(d); g_dex[i] = NULL;
+    }
+    g_ndex = g_nboot_dex;
+    g_app_loader = NULL;
+    for (int i = g_nboot_cp; i < g_ncp; i++) free(g_cp[i]);
+    g_ncp = g_nboot_cp;
+    pthread_mutex_lock(&g_open_lock);
+    int w = 0;
+    for (int i = 0; i < g_nopened; i++) {
+        if (g_opened[i].first >= g_nboot_dex) { free(g_opened[i].path); continue; }
+        g_opened[w++] = g_opened[i];
+    }
+    g_nopened = w;
+    pthread_mutex_unlock(&g_open_lock);
+    tl_log_line("dvm: the app's classes are dropped; the boot path stays");
+}
 
 static jobj *dex_cookie(int first, int count)
 {

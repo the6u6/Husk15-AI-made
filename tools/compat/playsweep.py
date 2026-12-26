@@ -8,12 +8,12 @@ harness of the engine the app would choose, and record how far each got.
 
 Writes <out>/<pkg>.log and <pkg>.png per app and <out>/summary.json; prints one line per app.
 """
-import argparse, glob, json, os, re, subprocess, sys
+import time, argparse, glob, json, os, re, subprocess, sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
-BIN = '/Volumes/GTAV/husk2/bin'
+BIN = os.environ.get('HUSK_BIN', '/Volumes/GTAV/husk2/bin')
 JAVA = os.environ.get('HUSK_JAVAAPP', '/Volumes/GTAV/husk2/java/javaapp-test')
-SCAN = '/Volumes/GTAV/husk2/tl-scan'
+SCAN = os.environ.get('HUSK_SCAN', '/Volumes/GTAV/husk2/tl-scan')
 # the harness of the driver the app picks for each engine (TranslationLayer.swift's nativeEngine)
 NATIVE = {'Unity (IL2CPP)': 'unity-test', 'Unity': 'unity-test', 'Unity (Mono)': 'unity-test',           'Cocos': 'cocos-test', 'Godot': 'godot-test', 'GameMaker': 'gamemaker-test',
           'NativeActivity': 'ue-test', 'Unreal Engine': 'ue-test', 'Rockstar': 'gta-test', 'Minecraft': 'ga-test'}
@@ -26,7 +26,7 @@ def apks(d):
 def summarise(text):
     m = re.search(r"main thread ended with (.*)", text)
     crash = re.search(r'=== CRASH: ([^\n]*)\n\s*pc\s+\S+\s+(\S+)\s*(\S*)', text)
-    frames = re.findall(r'(\d+) frames? in \d+ s', text)
+    frames = re.findall(r'(\d+) frames? in \d+ s', text) or re.findall(r'\(frame (\d+)\)', text)   # the Java harness says it on its screenshot
     exitm = re.search(r'bionic: exit\((\d+)\) called from (\S+)', text)
     return {
         'java_error': m.group(1)[:300] if m else None,
@@ -41,13 +41,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('folder'); ap.add_argument('--out', default='/Volumes/GTAV/husk2/sweep'); ap.add_argument('--secs', type=int, default=45)
     ap.add_argument('--only', nargs='*')
+    ap.add_argument('--jitless', action='store_true', help="Husk 3.2's JIT-less mode: each app's libraries (and the Java runtime's) become "
+                    'dylibs first (BIN/elf2macho-test --prepare, cached in --aot), and the app runs with no executable memory (TL_NO_XMEM=1)')
+    ap.add_argument('--aot', default=os.path.expanduser('~/Library/Caches/husk-regress/aot'))
+    ap.add_argument('--resume', action='store_true', help='skip apps that already have a log in --out, and add to its summary.json')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     rows = []
+    summary = os.path.join(a.out, 'summary.json')
+    if a.resume and os.path.exists(summary): rows = json.load(open(summary))
     for d in sorted(glob.glob(os.path.join(a.folder, '*'))):
         if not os.path.isdir(d): continue
         pkg = os.path.basename(d)
         if a.only and pkg not in a.only: continue
+        if a.resume and os.path.exists(os.path.join(a.out, pkg + '.log')): continue
+        # another GPU job (a PS5 run) wants the GPU to itself: wait between apps while this file exists
+        while os.path.exists('/tmp/aw/pause'): time.sleep(10)
+        # the external drive the apps and harness live on drops out when it overheats: wait for it rather than fail every app
+        while not os.path.isdir(os.path.dirname(a.out.rstrip('/'))) or not os.path.isdir(a.folder): time.sleep(30)
         if not glob.glob(os.path.join(d, '*.apk')): continue
         base, splits = apks(d)
         rep = json.loads(subprocess.run([SCAN, base] + splits, capture_output=True, text=True).stdout or '{}')
@@ -55,11 +66,19 @@ def main():
         log, shot = os.path.join(a.out, pkg + '.log'), os.path.join(a.out, pkg + '.png')
         for f in (log, shot, shot[:-4] + '.web.png'):
             if os.path.exists(f): os.remove(f)
-        env = dict(os.environ, TL_AUDIO_MUTE='1', TL_PACKAGE=pkg, TL_PKG=pkg, TMPDIR='/Volumes/GTAV/husk2/tmp')
+        env = dict(os.environ, TL_AUDIO_MUTE='1', TL_PACKAGE=pkg, TL_PKG=pkg, TMPDIR=os.environ.get('HUSK_TMP', '/Volumes/GTAV/husk2/tmp'))
+        if 'HUSK_TMP' in os.environ: env.setdefault('TL_TMP', os.environ['HUSK_TMP'])
         abis = rep.get('abis') or []
         if abis and 'arm64-v8a' not in abis:
             rows.append({'pkg': pkg, 'engine': engine, 'harness': None, 'verdict': 'no arm64 code'}); print(pkg, 'no arm64 code'); continue
         libs = [l['name'] for l in rep.get('libraries', []) if l.get('abi') == 'arm64-v8a']
+        if a.jitless:
+            runtime = glob.glob(os.path.join(ROOT, 'build', 'java-runtime', '**', '*.so'), recursive=True)
+            p = subprocess.run([os.path.join(BIN, 'elf2macho-test'), '--prepare', a.aot, base] + splits + runtime, capture_output=True, text=True, errors='replace')
+            if p.returncode != 0:
+                rows.append({'pkg': pkg, 'engine': engine, 'harness': None, 'verdict': 'preparing dylibs failed: ' + (p.stdout + p.stderr)[-200:]})
+                print(pkg, 'preparing dylibs failed'); continue
+            env.update(TL_NO_XMEM='1', TL_AOT_DIR=a.aot)
         if engine == 'Cocos' and 'libfmod.so' not in libs: engine = 'Java'          # the app's rule: other cocos2d-x games run on Java
         if engine in NATIVE:
             harness = NATIVE[engine]
@@ -82,6 +101,13 @@ def main():
             text = r.stdout + r.stderr; rc = r.returncode
         except subprocess.TimeoutExpired as e:
             text = (e.stdout or b'').decode('utf-8', 'replace') if isinstance(e.stdout, bytes) else (e.stdout or ''); rc = 'timeout'
+        if not os.path.isdir(a.folder) or not os.path.isdir(a.out):
+            # the drive dropped during the run: its result means nothing, so wait for the drive and leave this app without a log
+            # (a --resume pass runs it again)
+            print('%-40s drive dropped during the run; skipped' % pkg, flush=True)
+            while not os.path.isdir(a.folder): time.sleep(30)
+            os.makedirs(a.out, exist_ok=True)
+            continue
         open(log, 'w').write(text)
         fm = re.search(r'^frames: (\S+)', text, re.M)
         if fm:
@@ -89,11 +115,13 @@ def main():
             if bmps and not os.path.exists(shot): subprocess.run(['sips', '-s', 'format', 'png', bmps[-1], '--out', shot], capture_output=True)
             subprocess.run(['rm', '-rf', fm.group(1)])
         dm = re.search(r'^data: (\S+)', text, re.M)
-        if dm and dm.group(1).startswith('/Volumes/GTAV/husk2/tmp/'): subprocess.run(['chmod', '-R', 'u+w', dm.group(1)], capture_output=True); subprocess.run(['rm', '-rf', dm.group(1)])
+        if dm and dm.group(1).startswith(os.environ.get('HUSK_TMP', '/Volumes/GTAV/husk2/tmp') + '/'): subprocess.run(['chmod', '-R', 'u+w', dm.group(1)], capture_output=True); subprocess.run(['rm', '-rf', dm.group(1)])
         row = {'pkg': pkg, 'engine': engine or 'Java', 'harness': harness, 'rc': rc}
         row.update(summarise(text))
-        rows.append(row)
+        rows = [r for r in rows if r.get('pkg') != pkg] + [row]
+        json.dump(rows, open(summary, 'w'), indent=1)
         print('%-40s %-16s rc=%-7s frames=%-5s %s' % (pkg, (engine or 'Java')[:16], rc, row['frames'], row['java_error'] or row['crash'] or row['exit'] or ('finished' if row['finished'] else '')), flush=True)
     json.dump(rows, open(os.path.join(a.out, 'summary.json'), 'w'), indent=1)
 
-main()
+if __name__ == '__main__':   # classify.py and the pipelines import summarise() from here
+    main()

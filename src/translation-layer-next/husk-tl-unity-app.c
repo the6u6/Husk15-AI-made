@@ -39,6 +39,7 @@ static char g_geode_zip[1024], g_geode_launcher[1024];
 #include "husk-tl-gamemaker.h"
 #include "husk-tl-dvm.h"
 #include "husk-tl-dvm-javaapp.h"
+#include "husk-tl-aosp.h"
 #include "husk-tl-nativeactivity.h"
 #include "husk-tl-gtasa.h"
 #include "husk-tl-vulkan.h"
@@ -59,6 +60,7 @@ static struct {
     char *(*get_clipboard)(void);
     void (*share)(const char *utf8);
     void (*orientation)(int android_orientation);
+    void (*pick_documents)(const char *mime_types, int multiple);
 } g_java_host;
 
 static unsigned long engine_frames(void);
@@ -169,7 +171,9 @@ static void *heartbeat_thread(void *arg)
         if (tick < 40) usleep(500000); else sleep(3);          /* twice a second for the first twenty seconds */
         unsigned long f = engine_frames();
 #if TARGET_OS_IPHONE
-        tl_log_line("unity: alive: %lu frames (+%lu), %zu MiB left before jetsam", f, f - last, os_proc_available_memory() >> 20);
+        size_t guest_va = 0, va = tl_mm_address_space_used(&guest_va);
+        tl_log_line("unity: alive: %lu frames (+%lu), %zu MiB left before jetsam, %.1f GiB of address space mapped (%.1f GiB by the game)",
+                    f, f - last, os_proc_available_memory() >> 20, va / 1073741824.0, guest_va / 1073741824.0);
 #else
         tl_log_line("unity: alive: %lu frames (+%lu)", f, f - last);
 #endif
@@ -184,7 +188,7 @@ static void *heartbeat_thread(void *arg)
                           nm, (unsigned long long)seen, (unsigned long long)tl_va_clobber.x21, (unsigned long long)tl_va_clobber.mask);
           } }
         if ((A.engine == ENGINE_COCOS && tl_cocos_ended()) || (A.engine == ENGINE_GODOT && tl_godot_ended()) || (A.engine == ENGINE_GAMEMAKER && tl_gm_ended()) || (A.engine == ENGINE_JAVA && tl_javaapp_ended())) atomic_store(&A.state, HUSK_UNITY_ENDED);
-        if (atomic_load(&A.state) == HUSK_UNITY_ENDED || atomic_load(&A.state) == HUSK_UNITY_FAILED) return NULL;
+        { int st = atomic_load(&A.state); if (st == HUSK_UNITY_ENDED || st == HUSK_UNITY_FAILED || st == HUSK_UNITY_IDLE) return NULL; }
     }
 }
 
@@ -250,16 +254,12 @@ static bool manifest_launcher_activity(const char *apk, const char *package, cha
 static void *java_boot(void *arg)
 {
     bool *ok = arg;
+    if (tl_dvm_running()) { *ok = true; return NULL; }
     const char *r = g_java_root;
-    static const char *const jars[] = { "core-oj", "core-libart", "okhttp", "bouncycastle", "apache-xml" };
-    static char paths[10][1200];
-    const char *boot[10]; int nb = 0;
-    for (int i = 0; i < 5; i++) { snprintf(paths[nb], sizeof(paths[nb]), "%s/com.android.art/javalib/%s.jar", r, jars[i]); boot[nb] = paths[nb]; nb++; }
-    snprintf(paths[nb], sizeof(paths[nb]), "%s/com.android.i18n/javalib/core-icu4j.jar", r); boot[nb] = paths[nb]; nb++;
-    snprintf(paths[nb], sizeof(paths[nb]), "%s/com.android.conscrypt/javalib/conscrypt.jar", r); boot[nb] = paths[nb]; nb++;
-    snprintf(paths[nb], sizeof(paths[nb]), "%s/husk-framework.dex", r); boot[nb] = paths[nb]; nb++;
-    /* Apache HttpClient, which Android gives apps that target 27 or lower (or ask for it in their manifest) */
-    snprintf(paths[nb], sizeof(paths[nb]), "%s/org.apache.http.legacy.jar", r); boot[nb] = paths[nb]; nb++;
+    static char paths[20][1200];
+    const char *boot[20];
+    int nb = husk_aosp_boot_jars(r, paths, 20, boot);
+    if (husk_aosp_using()) husk_aosp_start_system();
     char v[1200];
     snprintf(v, sizeof(v), "%s/com.android.art", r); setenv("ANDROID_ART_ROOT", v, 1);
     snprintf(v, sizeof(v), "%s/com.android.i18n", r); setenv("ANDROID_I18N_ROOT", v, 1);
@@ -272,6 +272,10 @@ static void *java_boot(void *arg)
     snprintf(v, sizeof(v), "%s/com.android.conscrypt/lib64", r); tl_ld_add_search_dir(v);
     snprintf(v, sizeof(v), "%s/com.android.art/lib64", r);
     if (!tl_dvm_load_natives(v)) tl_log_line("java: libcore's natives did not all load");
+    if (husk_aosp_using()) {
+        snprintf(v, sizeof(v), "%s/aosp/lib64", r); tl_ld_add_search_dir(v);
+        snprintf(v, sizeof(v), "%s/lib64", r); tl_ld_add_search_dir(v);
+    }
     *ok = true;
     return NULL;
 }
@@ -354,6 +358,7 @@ static void *launch_thread(void *arg)
                 .density = g_java_density, .metal_layer = A.layer, .angle_egl = A.angle, .angle_gles = NULL,
                 .framework_res = fwres, .show_keyboard = g_java_host.keyboard, .set_clipboard = g_java_host.set_clipboard,
                 .get_clipboard = g_java_host.get_clipboard, .share = g_java_host.share, .set_orientation = g_java_host.orientation,
+                .pick_documents = g_java_host.pick_documents,
                 .insets = { g_java_insets[0], g_java_insets[1], g_java_insets[2], g_java_insets[3] }, .night_mode = g_java_night,
             };
             ok = tl_javaapp_start(&cfg);
@@ -419,11 +424,41 @@ static void *launch_thread(void *arg)
     for (;;) pause();
 }
 
+void husk_native_unload(void)
+{
+    int st = atomic_load(&A.state);
+    if (st == HUSK_UNITY_IDLE) return;
+    for (int i = 0; i < 200 && atomic_load(&A.state) == HUSK_UNITY_STARTING; i++) usleep(50000);
+    st = atomic_load(&A.state);
+    if (st == HUSK_UNITY_IDLE) return;
+    husk_unity_set_paused(true);
+    if (A.engine == ENGINE_JAVA) tl_javaapp_stop();
+    else if (A.engine == ENGINE_COCOS) tl_cocos_stop();
+    else if (A.engine == ENGINE_GODOT) tl_godot_stop();
+    else if (A.engine == ENGINE_UNITY) tl_unity_stop();
+    if (tl_dvm_running()) tl_dvm_drop_app();
+    tl_ld_reset_session();
+    A.nextra = 0;
+    A.apk[0] = 0;
+    atomic_store(&A.state, HUSK_UNITY_IDLE);
+    tl_log_line("native: session cleared; another app can start");
+}
+
 static bool launch(int engine, const char *apk, const char *data_dir, void *metal_layer, int width, int height,
                    const char *angle_dylib, const char *ca_bundle)
 {
     int expected = HUSK_UNITY_IDLE;
     if (!apk || !data_dir || !metal_layer || width <= 0 || height <= 0 || !angle_dylib) return false;
+    int st = atomic_load(&A.state);
+    if (st == HUSK_UNITY_STARTING) return false;
+    if (st != HUSK_UNITY_IDLE) {
+        if (st == HUSK_UNITY_RUNNING && A.apk[0] && !strcmp(A.apk, apk)) return false;
+        if (A.apk[0] && strcmp(A.apk, apk) != 0) {
+            tl_log_line("native: %s is still loaded; close Husk to start %s", A.apk, apk);
+            return false;
+        }
+        husk_native_unload();
+    }
     if (!atomic_compare_exchange_strong(&A.state, &expected, HUSK_UNITY_STARTING)) return false;
     A.engine = engine;
     snprintf(A.apk, sizeof(A.apk), "%s", apk);
@@ -524,6 +559,8 @@ void husk_java_set_night_mode(int night) { g_java_night = night != 0; }
 void husk_java_insert_text(const char *utf8) { if (java_running()) tl_javaapp_text(utf8); }
 void husk_java_delete_backward(void) { if (java_running()) tl_javaapp_text_delete(); }
 void husk_java_text_action(void) { if (java_running()) tl_javaapp_text_action(); }
+void husk_java_set_document_picker(void (*pick)(const char *mime_types, int multiple)) { g_java_host.pick_documents = pick; }
+void husk_java_documents_picked(const char *const *paths, int n) { if (java_running()) tl_javaapp_documents_picked(paths, n); }
 void husk_java_keyboard_closed(void) { if (java_running()) tl_javaapp_keyboard_closed(); }
 void husk_java_back(void) { if (atomic_load(&A.state) == HUSK_UNITY_RUNNING && A.engine == ENGINE_JAVA) tl_javaapp_back(); }
 void tl_web_attach(void *screen_view, void *container, float scale, bool fresh);
@@ -546,6 +583,8 @@ void husk_flutter_set_close_handler(void (*fn)(void)) { tl_flutter_set_close_han
 void tl_set_cacerts_dir(const char *dir);
 void tl_set_system_fonts_dir(const char *dir);
 /* The certificates and fonts Android keeps under /system, as copies the app carries (cacerts/, and fonts/ + etc/fonts.xml). */
+void tl_set_extra_fonts_dir(const char *dir);
+void husk_native_set_extra_fonts(const char *dir) { tl_set_extra_fonts_dir(dir); }
 void husk_native_set_system_files(const char *cacerts_dir, const char *fonts_root)
 {
     if (cacerts_dir) tl_set_cacerts_dir(cacerts_dir);
@@ -589,6 +628,14 @@ void husk_cocos_insert_text(const char *utf8) { if (atomic_load(&A.state) == HUS
 void husk_cocos_delete_backward(void) { if (atomic_load(&A.state) == HUSK_UNITY_RUNNING && A.engine == ENGINE_COCOS) tl_cocos_delete_backward(); }
 void husk_cocos_key_down(int keycode) { if (atomic_load(&A.state) == HUSK_UNITY_RUNNING && A.engine == ENGINE_COCOS) tl_cocos_key_down(keycode); }
 void husk_cocos_request_text(void (*cb)(const char *utf8)) { if (atomic_load(&A.state) == HUSK_UNITY_RUNNING && A.engine == ENGINE_COCOS) tl_cocos_request_content_text(cb); }
+
+/* Unity games: TouchScreenKeyboard's field (an InputField, a player name), typed into from the iPhone's keyboard. */
+void husk_unity_set_keyboard_handler(void (*handler)(int action, int kind)) { tl_unity_set_keyboard_handler(handler); }
+static bool unity_running(void) { return atomic_load(&A.state) == HUSK_UNITY_RUNNING && A.engine == ENGINE_UNITY; }
+void husk_unity_insert_text(const char *utf8) { if (unity_running()) tl_unity_insert_text(utf8); }
+void husk_unity_delete_backward(void) { if (unity_running()) tl_unity_delete_backward(); }
+void husk_unity_finish_text(int done) { if (unity_running()) tl_unity_finish_text(done != 0); }
+void husk_unity_text(char *out, unsigned long cap) { if (cap) out[0] = 0; if (unity_running()) tl_unity_text_copy(out, cap); }
 
 /* Minecraft and other GameActivity games: GameTextInput's field, typed into from the iPhone's keyboard. */
 void husk_ga_set_keyboard_handler(void (*handler)(int action)) { tl_ga_set_keyboard_handler(handler); }

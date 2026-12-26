@@ -371,6 +371,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public final void huskAttach(husk.ViewRoot root) { dispatchAttachedToWindow(root, VISIBLE); }
     public final void huskDetach() { dispatchDetachedFromWindow(); }
     void dispatchAttachedToWindow(husk.ViewRoot root, int visibility) {
+        /* already attached: a child the app added while its parent was being attached (RNScreens' TabsContainer) is reached
+           by addView and by the parent's pass both, and must hear onAttachedToWindow once */
+        if (mRoot != null) return;
         mRoot = root;
         if (mLayoutParams != null) mLayoutParams.resolveLayoutDirection(getLayoutDirection());
         mWindowAttachCount++;
@@ -519,13 +522,17 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean isDrawingCacheEnabled() { return false; }
     public void buildDrawingCache() {}
     public void buildDrawingCache(boolean a) {}
-    public void destroyDrawingCache() {}
+    private Bitmap mDrawingCache;
+    public void destroyDrawingCache() { if (mDrawingCache != null) mDrawingCache.recycle(); mDrawingCache = null; }
     public void setDrawingCacheQuality(int q) {}
     public void setDrawingCacheBackgroundColor(int c) {}
     public Bitmap getDrawingCache() { return getDrawingCache(false); }
     public Bitmap getDrawingCache(boolean a) {
         if (getWidth() <= 0 || getHeight() <= 0) return null;
-        Bitmap b = Bitmap.createBitmap(getWidth(), getHeight(), Bitmap.Config.ARGB_8888);
+        // one cache per view, as Android keeps it, drawn again on each call
+        Bitmap b = mDrawingCache;
+        if (b == null || b.isRecycled() || b.getWidth() != getWidth() || b.getHeight() != getHeight()) { destroyDrawingCache(); b = mDrawingCache = Bitmap.createBitmap(getWidth(), getHeight(), Bitmap.Config.ARGB_8888); }
+        else b.eraseColor(0);
         Canvas c = new Canvas(b); draw(c); c.huskRelease();
         return b;
     }
@@ -939,7 +946,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         return mOnApplyInsets != null ? mOnApplyInsets.onApplyWindowInsets(this, i) : onApplyWindowInsets(i);
     }
     public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener l) { mOnApplyInsets = l; }
-    public WindowInsets getRootWindowInsets() { return mRoot != null ? mRoot.insets() : null; }
+    /* null on Android only before the view is attached; Unity reads it from a posted runnable that can run before Husk attaches its view */
+    public WindowInsets getRootWindowInsets() { return mRoot != null ? mRoot.insets() : husk.ViewRoot.screenInsets(); }
     public WindowInsets computeSystemWindowInsets(WindowInsets in, Rect outLocal) { outLocal.set(in.getSystemWindowInsetLeft(), in.getSystemWindowInsetTop(), in.getSystemWindowInsetRight(), in.getSystemWindowInsetBottom()); return in.consumeSystemWindowInsets(); }
     public void requestApplyInsets() { if (mRoot != null) mRoot.requestApplyInsets(); }
     @Deprecated public void requestFitSystemWindows() { requestApplyInsets(); }
@@ -1174,6 +1182,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo o) { return null; }
     public boolean checkInputConnectionProxy(View v) { return false; }
     public void cancelPendingInputEvents() { removeCallbacks(mPendingLongPress); mPrivateFlags &= ~PFLAG_PREPRESSED; }
+    public void cancelLongPress() { removeCallbacks(mPendingLongPress); }
     public void setPointerIcon(PointerIcon p) {}
     public PointerIcon getPointerIcon() { return null; }
     public PointerIcon onResolvePointerIcon(MotionEvent e, int i) { return null; }
@@ -1235,6 +1244,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         return onTouchEvent(e);
     }
     public boolean onFilterTouchEventForSecurity(MotionEvent e) { return true; }
+    /** The time of the frame being drawn, on the uptime clock (Compose draws its layers with it). */
+    public long getDrawingTime() { return android.os.SystemClock.uptimeMillis(); }
     public boolean dispatchGenericMotionEvent(MotionEvent e) {
         if (mOnGeneric != null && mEnabled && mOnGeneric.onGenericMotion(this, e)) return true;
         return onGenericMotionEvent(e);

@@ -19,18 +19,11 @@ options:
   projectFormat: xcode15_3
   bundleIdPrefix: com.husk
   deploymentTarget:
-    # EXPERIMENTAL iOS 14 floor. Not proven to build; see IOS14-EXPERIMENT.md.
-    #
-    # The working configuration is 15.0. To go back, put iOS: "15.0" here, put
-    # 15.0 back into the three build scripts, and restore the HuskJITHelper
-    # target and the Embed StikJIT phase -- all of which IOS14-EXPERIMENT.md
-    # lists with the exact text.
-    #
-    # 14.0 forces Xcode 15.x, not 16: Xcode 16 already raised the minimum
-    # deployment target to iOS 15, so only 15.x (iOS 17.5 SDK, floor iOS 12)
-    # can express this. Xcode 15.4 runs on macOS Sonoma 14.x only, which on
-    # GitHub means the macos-14 image -- fully unsupported from 2026-11-02.
-    iOS: "14.0"
+    # Husk15 fork: keep iOS 14.0 source compatibility (Compat14/Compat15
+    # shims), but build for 15.0+ for now because macos-14 CI runners were
+    # discontinued. Native libs are built at 15.0; see IOS14-EXPERIMENT.md and
+    # IOS15-PORT.md.
+    iOS: "15.0" 
   createIntermediateGroups: true
 
 settings:
@@ -266,4 +259,5 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGN_STYLE: Automatic
+        OTHER_LDFLAGS: ["$(inherited)", "-weak_framework", "ActivityKit"]
         TARGETED_DEVICE_FAMILY: "1"

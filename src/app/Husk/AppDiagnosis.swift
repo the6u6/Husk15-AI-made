@@ -10,7 +10,7 @@ import SwiftUI
 struct AppDiagnosis: Identifiable, Equatable {
     enum Kind: String {
         case badAPK, unsupportedCPU, missingSplits, protected, needsGoogle, missingFeature, javaCrash, nativeCrash, closedItself,
-             missingFunction, noProgress
+             missingFunction, noProgress, noJIT, outOfAddressSpace
     }
     let id = UUID()
     let kind: Kind
@@ -33,6 +33,8 @@ struct AppDiagnosis: Identifiable, Equatable {
         case .missingFeature, .missingFunction: return "puzzlepiece"
         case .javaCrash, .nativeCrash: return "exclamationmark.triangle.fill"
         case .noProgress: return "hourglass"
+        case .noJIT: return "bolt.slash"
+        case .outOfAddressSpace: return "memorychip"
         }
     }
 
@@ -56,7 +58,7 @@ struct AppDiagnosis: Identifiable, Equatable {
         }
         if r.verdict == "noArm64" {
             return AppDiagnosis(kind: .unsupportedCPU, title: "Not supported: wrong kind of CPU code",
-                                detail: r.summary + " iPhones run 64-bit ARM (arm64) code. Look for an arm64 or universal build of this app.",
+                                detail: r.summary + " Husk runs ARM (arm64 and 32-bit ARM translated to arm64). Look for an ARM build of this app.",
                                 evidence: "ABIs: " + r.abis.joined(separator: ", "))
         }
         if app.apks.count == 1, let base = app.apks.first, husk_apk_split_required(base) != 0 {
@@ -79,6 +81,53 @@ struct AppDiagnosis: Identifiable, Equatable {
     /// The reason a run stopped, from its log; nil when nothing in it explains the end (the app closed the normal way).
     static func fromLog(_ text: String) -> AppDiagnosis? {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+
+        // No executable memory: on iOS with TXM only a debugger can grant it, and without it the loader cannot load Android's own
+        // libraries, so everything after (java.lang.System failing to initialise, missing natives) follows from this
+        if let l = lines.first(where: { $0.contains("no StikDebug JIT region") }) {
+            return AppDiagnosis(kind: .noJIT, title: "JIT is not enabled",
+                                detail: "This iPhone only lets an app run translated code while a debugger enables JIT for it. Open Husk "
+                                    + "through StikDebug, or tap Turn On JIT in Husk, then start the app again.",
+                                evidence: l)
+        }
+
+        // iOS closed Husk for memory: the runtime's last readings ("N MiB left before jetsam") had fallen to almost nothing. Checked
+        // before what the log said earlier in the run, which may only be a warning (#175: an OBB note, then an out-of-memory end).
+        let left = lines.suffix(40).compactMap { l -> Int? in
+            guard let r = l.range(of: " MiB left before jetsam") else { return nil }
+            return Int(l[..<r.lowerBound].split(separator: " ").last ?? "")
+        }
+        if let last = left.last, last < 80 {
+            return AppDiagnosis(kind: .noProgress, title: "Ran out of memory",
+                                detail: "iOS closed Husk because the game used all the memory it allows an app (\(last) MiB were left). "
+                                    + "Close other apps and try again; lower graphics settings in the game help. On SideStore or AltStore, "
+                                    + "GetMoreRam raises the limit.",
+                                evidence: lines.last { $0.contains("left before jetsam") })
+        }
+
+        // The JIT region is shared: Android (QEMU) holds its top half while it runs, an app's libraries fill it from the bottom
+        if let l = lines.first(where: { $0.contains("but QEMU holds its top") || $0.contains("of TCG") && $0.contains("no room for") }) {
+            return AppDiagnosis(kind: .noJIT, title: "Not enough JIT memory",
+                                detail: "Android and this app share the memory Husk runs translated code in, and together they do not fit. "
+                                    + "Close Husk and open it again, then start only the app (or only Android).",
+                                evidence: l)
+        }
+
+        // Out of address space, not memory: a reservation of address space was refused (an allocator's PROT_NONE mmap failing with
+        // ENOMEM), and the engine gave up. Unity's own allocators reserve 256 MiB regions, as 512 MiB each, far ahead of use; an iOS
+        // app without the extended-virtual-addressing entitlement has a few GiB of address space, and installs re-signed with their
+        // user's own team often lose it. What follows the refusal (a crash, iOS closing Husk) follows from it.
+        if let i = lines.firstIndex(where: { $0.contains("mmap FAILED") && $0.contains(" prot=0 ") && $0.contains("errno=12") }),
+           let oom = lines[i...].first(where: { $0.contains("System out of memory!") }) {
+            return AppDiagnosis(kind: .outOfAddressSpace, title: String(localized: "Out of address space"),
+                                detail: String(localized: """
+                                        The game ran out of address space, not memory: iOS refused to set aside more addresses for it. An app \
+                                        without the extended virtual addressing entitlement gets only a few GB of addresses, and installs \
+                                        re-signed with your own Apple account or team often lose that entitlement. Install Husk with it kept, \
+                                        then start the game again.
+                                        """),
+                                evidence: lines[i] + "\n" + oom)
+        }
 
         // A native crash: the runtime's crash handler names the library the bad instruction was in
         if let i = lines.lastIndex(where: { $0.contains("=== CRASH:") || $0.contains("*** FATAL SIGNAL") }) {
@@ -242,11 +291,7 @@ struct AppStoppedOverlay: View {
                 AppDiagnosisCard(diagnosis: diagnosis, showsEvidence: true)
                 HStack(spacing: 10) {
                     if let report {
-                        // `.huskBordered()` and `.huskBorderedProminent()` are
-                        // functions, not static style properties -- see below.
-                        Button(action: { sharingReport = true }) {
-                            Label("Share Report", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
-                        }
+                        HuskShareLink(item: report) { Label("Share Report", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity) }
                             .huskBordered()
                     }
                     Button(action: close) { Text("Close").frame(maxWidth: .infinity) }

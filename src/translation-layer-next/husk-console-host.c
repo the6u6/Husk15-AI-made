@@ -24,10 +24,19 @@
 
 void tl_log_line(const char *fmt, ...);
 /* The Android side's gate (husk-tl-unity-app.c). */
-const char *husk_native_loaded_apk(void);
+/* weak: the Mac harnesses are built without the app glue that defines it (tools/regress/build.sh) */
+const char *husk_native_loaded_apk(void) __attribute__((weak_import));
 
 static const HuskConsoleModuleV1 *g_module;
 static HuskHostV1 g_host;
+
+/* The app's keyboard for a game's text dialog (husk_console_set_text_requester); none: the module answers for the player. */
+static husk_console_text_requester g_text_requester;
+void husk_console_set_text_requester(husk_console_text_requester fn) { g_text_requester = fn; }
+static int host_request_text(const char *title, const char *initial, uint32_t max_chars, void (*done)(void *, const char *), void *ctx)
+{
+    return g_text_requester ? g_text_requester(title, initial, max_chars, done, ctx) : -1;
+}
 static int g_log_fd = -1;
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct timespec g_t0;
@@ -80,6 +89,44 @@ static void task_usage(uint64_t *virtual_bytes, unsigned *threads)
 #endif
 }
 
+/* iOS gives large mappings one window from 0x70_0000_0000. What is in it: bytes in use, the highest end, the largest
+ * gap below that end, and the biggest users by VM tag (0 untagged, 240-255 app-specific, the rest Apple's). */
+#define CONSOLE_WINDOW_BASE 0x7000000000ull
+static void window_usage(char *out, size_t outlen)
+{
+    out[0] = 0;
+#if defined(__APPLE__)
+    uint64_t by_tag[256] = {0}, used = 0, top = CONSOLE_WINDOW_BASE, gap = 0, prev_end = CONSOLE_WINDOW_BASE;
+    vm_address_t addr = (vm_address_t)CONSOLE_WINDOW_BASE;
+    for (;;) {
+        vm_size_t size = 0;
+        vm_region_extended_info_data_t info;
+        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t object = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS) break;
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        uint64_t start = addr, end = addr + size;
+        if (start > prev_end && start - prev_end > gap) gap = start - prev_end;
+        prev_end = end;
+        used += size;
+        by_tag[info.user_tag & 0xff] += size;
+        if (end > top) top = end;
+        addr = (vm_address_t)end;
+    }
+    int n = snprintf(out, outlen, "window used %llu MiB, top 0x%llx, largest gap %llu MiB, tags", (unsigned long long)(used >> 20),
+                     (unsigned long long)top, (unsigned long long)(gap >> 20));
+    for (int k = 0; k < 5 && n > 0 && (size_t)n < outlen; k++) {
+        int best = -1;
+        for (int t = 0; t < 256; t++) if (by_tag[t] && (best < 0 || by_tag[t] > by_tag[best])) best = t;
+        if (best < 0) break;
+        n += snprintf(out + n, outlen - (size_t)n, " %d:%llu", best, (unsigned long long)(by_tag[best] >> 20));
+        by_tag[best] = 0;
+    }
+#else
+    (void)outlen;
+#endif
+}
+
 static void host_log_line(const char *line)
 {
     struct timespec t;
@@ -121,6 +168,9 @@ static void log_usage(void)
     host_log("console: footprint %llu MiB, %llu MiB available, %llu MiB address space, %u threads",
              (unsigned long long)(host_footprint() >> 20), (unsigned long long)(host_available_memory() >> 20),
              (unsigned long long)(virtual_bytes >> 20), threads);
+    char window[256];
+    window_usage(window, sizeof(window));
+    if (window[0]) host_log("console: %s", window);
 }
 
 static void *pad_loop(void *arg)
@@ -182,7 +232,7 @@ bool husk_console_launch(const husk_console_launch_args *a, char *err, size_t er
         return false;
     }
     /* One game per process: an Android game's engine holds the same JIT region. */
-    if (husk_native_loaded_apk()) {
+    if (husk_native_loaded_apk && husk_native_loaded_apk()) {
         snprintf(err, errlen, "another game is already loaded in this session; close Husk and open it again");
         return false;
     }
@@ -193,7 +243,7 @@ bool husk_console_launch(const husk_console_launch_args *a, char *err, size_t er
     if (!lib) { snprintf(err, errlen, "could not load %s: %s", a->module_path, dlerror()); return false; }
     husk_console_module_v1_fn entry = (husk_console_module_v1_fn)dlsym(lib, "husk_console_module_v1");
     const HuskConsoleModuleV1 *m = entry ? entry() : NULL;
-    if (!m || m->version != HUSK_CONSOLE_ABI_VERSION || m->struct_size < sizeof(HuskConsoleModuleV1)) {
+    if (!m || m->version != HUSK_CONSOLE_ABI_VERSION || m->struct_size < offsetof(HuskConsoleModuleV1, install_package)) {
         snprintf(err, errlen, "%s is not a console module this Husk understands", a->module_path);
         return false;
     }
@@ -218,6 +268,7 @@ bool husk_console_launch(const husk_console_launch_args *a, char *err, size_t er
     g_host.footprint = host_footprint;
     g_host.log_line = host_log_line;
     g_host.vulkan_library_path = a->vulkan_path;
+    g_host.request_text = host_request_text;
 
     host_log("console: %s module, JIT region %zu MiB (ceiling %zu MiB), %zu MiB available", m->platform,
              husk_jit_arena_held_bytes() >> 20, husk_jit_arena_ceiling_bytes() >> 20, (size_t)(host_available_memory() >> 20));
@@ -246,4 +297,20 @@ void husk_console_stop(void) { if (g_module) g_module->stop(); }
 bool husk_console_take_pending_restart(char *path, int path_size, char *args, int args_size)
 {
     return g_module && g_module->take_pending_restart(path, path_size, args, args_size) != 0;
+}
+
+bool husk_console_install_package(const char *module_path, const char *package, const char *dest_dir,
+                                  void (*progress)(void *ctx, uint64_t done, uint64_t total), void *ctx, char *err, size_t errlen)
+{
+    /* The same handle launch gets later: dlopen counts references to one image. */
+    void *lib = dlopen(module_path, RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { snprintf(err, errlen, "could not load %s: %s", module_path, dlerror()); return false; }
+    husk_console_module_v1_fn entry = (husk_console_module_v1_fn)dlsym(lib, "husk_console_module_v1");
+    const HuskConsoleModuleV1 *m = entry ? entry() : NULL;
+    if (!m || m->version != HUSK_CONSOLE_ABI_VERSION || m->struct_size < offsetof(HuskConsoleModuleV1, install_package) + sizeof(void *)
+        || !m->install_package) {
+        snprintf(err, errlen, "this build's console module cannot install packages");
+        return false;
+    }
+    return m->install_package(package, dest_dir, progress, ctx, err, (int)errlen) == 0;
 }

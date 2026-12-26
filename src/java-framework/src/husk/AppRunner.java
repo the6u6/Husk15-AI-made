@@ -26,10 +26,38 @@ public final class AppRunner {
     private static long downTime;
     private static boolean sPausedByHost;
 
+    /** Another APK is about to start: forget this app's activities, loader and factory. */
+    public static void resetSession() {
+        sStack.clear();
+        sApp = null;
+        sHandler = null;
+        down = 0;
+        downTime = 0;
+        sPausedByHost = false;
+        sLoader = null;
+        sAdopted = null;
+        sFactory = android.app.AppComponentFactory.DEFAULT;
+        Looper.setInputSink(null);
+        Manifest.reset();
+    }
+
     private static ClassLoader sLoader;
     /** The app's class loader, as Android gives every app: a PathClassLoader over its APK and splits. Its classes say they come from
      *  it (Class.getClassLoader), and resources in the APKs are found through it. */
-    public static ClassLoader classLoader() { return sLoader != null ? sLoader : AppRunner.class.getClassLoader(); }
+    public static ClassLoader classLoader() {
+        // a packer's stub may have put a loader over the app's real code into LoadedApk.mClassLoader: components come from it
+        ClassLoader swapped = android.app.LoadedApk.self().getClassLoader();
+        if (swapped != baseClassLoader() && swapped != sAdopted) {
+            sAdopted = swapped;
+            Native.setAppClassLoader(swapped);
+            Thread.currentThread().setContextClassLoader(swapped);
+            android.util.Log.d("Husk", "the app installed a class loader of its own: " + swapped);
+        }
+        return swapped;
+    }
+    private static ClassLoader sAdopted;
+    /** The loader the app was launched with (its APK and splits, or what its component factory gave). */
+    public static ClassLoader baseClassLoader() { return sLoader != null ? sLoader : AppRunner.class.getClassLoader(); }
     private static void installClassLoader() {
         try {
             StringBuilder path = new StringBuilder(Native.apkPath());
@@ -42,6 +70,31 @@ public final class AppRunner {
         } catch (Throwable t) { android.util.Log.w("Husk", "the app's class loader: " + t); }
     }
 
+    /** android:appComponentFactory, as LoadedApk uses it: it may replace the class loader, then makes the app's components.
+     *  Protectors decrypt the app's real code there ("Protected app component factory was not installed" otherwise), and
+     *  androidx's CoreComponentFactory builds components through it. DEFAULT when the manifest names none. */
+    private static android.app.AppComponentFactory sFactory = android.app.AppComponentFactory.DEFAULT;
+    private static void installComponentFactory() {
+        String f = Manifest.appComponentFactory;
+        // androidx's CoreComponentFactory only builds components the default way (most AndroidX apps name it): leave those apps
+        // on the path they have always taken
+        if (f == null || f.isEmpty() || f.equals("androidx.core.app.CoreComponentFactory")) return;
+        try {
+            sFactory = (android.app.AppComponentFactory) Class.forName(f, true, classLoader()).newInstance();
+            ClassLoader cl = sFactory.instantiateClassLoader(classLoader(), android.content.pm.ApplicationInfo.self());
+            if (cl != null && cl != classLoader()) {
+                sLoader = cl;
+                Native.setAppClassLoader(cl);
+                Thread.currentThread().setContextClassLoader(cl);
+                android.util.Log.d("Husk", "component factory " + f + " gave the app a class loader of its own");
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("Husk", "component factory " + f + " did not start: " + t);
+            sFactory = android.app.AppComponentFactory.DEFAULT;
+        }
+    }
+    private static boolean usesFactory() { return sFactory != android.app.AppComponentFactory.DEFAULT; }
+
     public static void run(String activityClass, String applicationClass) throws Exception {
         android.webkit.MimeTypeMap.huskInstallDefault();
         KeyStoreProvider.install();
@@ -52,12 +105,18 @@ public final class AppRunner {
         if (Thread.getDefaultUncaughtExceptionHandler() == null) Thread.setDefaultUncaughtExceptionHandler(new UncaughtLogger());
         Manifest.read();
         installClassLoader();
+        installComponentFactory();
+        android.app.LoadedApk.self().huskSetClassLoader(baseClassLoader());
         ContextImpl base = ContextImpl.app();
         String appCls = applicationClass != null ? applicationClass : Manifest.applicationClass;
         Application app;
-        try { app = appCls != null ? (Application) Class.forName(appCls).newInstance() : new Application(); }
+        try {
+            if (appCls != null && usesFactory()) app = sFactory.instantiateApplication(classLoader(), appCls);
+            else app = appCls != null ? (Application) Class.forName(appCls, true, classLoader()).newInstance() : new Application();
+        }
         catch (ClassNotFoundException e) { android.util.Log.w("Husk", "no application class " + appCls); app = new Application(); }
         sApp = app;
+        android.app.ActivityThread.huskBind(app);
         Application.huskSet(app);
         ContextImpl.setApplication(app);
         app.huskAttach(base);
@@ -65,6 +124,11 @@ public final class AppRunner {
         Looper.setInputSink(AppRunner::deliver);
         applyInsets();
         app.onCreate();
+        /* as the system after boot: receivers in the manifest hear the device is up and the user is present, so WorkManager
+           and the app's own start-up jobs run before the first activity */
+        Broadcasts.send(app, new Intent(Intent.ACTION_BOOT_COMPLETED), true);
+        Broadcasts.send(app, new Intent(Intent.ACTION_LOCKED_BOOT_COMPLETED), true);
+        Broadcasts.send(app, new Intent("android.intent.action.USER_UNLOCKED"), true);
         Manifest.Component launcher = Manifest.activity(activityClass);
         Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         // started through the launcher's alias, the activity's component is the alias (Android compares that, not the class, when
@@ -76,7 +140,23 @@ public final class AppRunner {
         launch(activityClass, main, null, -1, launcher);
         Looper.loop();
     }
-    public static Application application() { return sApp; }
+    public static Application application() { Application a = android.app.ActivityThread.currentActivityThread().huskInitialApplication(); return a != null ? a : sApp; }
+    /** LoadedApk.makeApplication: the app's Application class (or the plain one) made through the loader and attached, not created
+     *  (whoever asked calls onCreate, as Instrumentation.callApplicationOnCreate does). */
+    public static Application makeApplication(String cls, ClassLoader loader) {
+        Application app;
+        try {
+            if (cls == null || cls.isEmpty()) app = new Application();
+            else if (usesFactory()) app = sFactory.instantiateApplication(loader, cls);
+            else app = (Application) Class.forName(cls, true, loader).newInstance();
+        } catch (Throwable t) {
+            android.util.Log.w("Husk", "makeApplication " + cls + ": " + t);
+            app = new Application();
+        }
+        if (app.getBaseContext() == null) app.huskAttach(ContextImpl.app());
+        android.app.ActivityThread.currentActivityThread().huskAddApplication(app);
+        return app;
+    }
     static final class UncaughtLogger implements Thread.UncaughtExceptionHandler {
         public void uncaughtException(Thread t, Throwable e) {
             android.util.Log.e("AndroidRuntime", "FATAL EXCEPTION: " + t.getName(), e);
@@ -92,7 +172,8 @@ public final class AppRunner {
         for (Manifest.Component p : ordered) {
             if (!p.enabled) continue;
             try {
-                ContentProvider cp = (ContentProvider) Class.forName(p.name).newInstance();
+                ContentProvider cp = usesFactory() ? sFactory.instantiateProvider(classLoader(), p.name)
+                        : (ContentProvider) Class.forName(p.name, true, classLoader()).newInstance();
                 ProviderInfo info = new ProviderInfo();
                 info.name = p.name; info.authority = p.authorities; info.packageName = Native.packageName(); info.exported = p.exported; info.metaData = p.metaData; info.grantUriPermissions = p.grantUriPermissions;
                 info.applicationInfo = app.getApplicationInfo();
@@ -114,7 +195,7 @@ public final class AppRunner {
     static Activity launch(String cls, Intent intent, Activity caller, int request, Manifest.Component info) throws Exception {
         android.util.Log.d("Husk", "launch " + cls);
         Activity prev = top();
-        Activity a = (Activity) Class.forName(cls).newInstance();
+        Activity a = usesFactory() ? sFactory.instantiateActivity(classLoader(), cls, intent) : (Activity) Class.forName(cls, true, classLoader()).newInstance();
         ContextImpl base = ContextImpl.forActivity();
         a.huskAttach(base, sApp, intent, info, caller, request);
         if (prev != null && prev.isResumedHusk()) prev.huskPause();
@@ -180,12 +261,20 @@ public final class AppRunner {
             if (text != null) Native.share(text);
             return;
         }
+        if (Documents.handles(i)) {
+            final Activity caller = from instanceof Activity ? (Activity) from : top();
+            sHandler.post(() -> Documents.pick(caller, i, request));
+            return;
+        }
         if ("android.intent.action.CHOOSER".equals(action)) { Intent inner = i.getParcelableExtra("android.intent.extra.INTENT"); if (inner != null) startActivity(from, inner, request, opts); return; }
         /* a screen of the system's (the account chooser, Settings pages, the permission dialog): Husk has none of them -- asked for a
            result, the caller hears the user backed out, as it would on a phone; otherwise nothing opens */
         String pkg = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
         boolean system = "android".equals(pkg) || "com.android.settings".equals(pkg) || "com.android.permissioncontroller".equals(pkg)
-            || (action != null && (action.startsWith("android.settings.") || action.startsWith("android.provider.Settings")));
+            || (action != null && (action.startsWith("android.settings.") || action.startsWith("android.provider.Settings")))
+            // the platform's own dialogs (turn on Bluetooth, NFC, device admin, the camera, request a role...): a phone always has
+            // a screen for these; Husk has none, so the caller hears the user said no (#170: SwagCycle asked for Bluetooth)
+            || (action != null && action.startsWith("android.") && pkg == null && i.getComponent() == null);
         if (system) {
             final Activity caller = from instanceof Activity ? (Activity) from : top();
             if (request >= 0 && caller != null) sHandler.post(() -> caller.huskActivityResult(request, Activity.RESULT_CANCELED, null));
@@ -316,5 +405,5 @@ public final class AppRunner {
             if (phase == 3) down = 0;
         }
     }
-    static final class ViewRootDispatch { static void key(KeyEvent e) { if (!ViewRoot.dispatchKey(e)) { Activity a = top(); if (a != null) a.dispatchKeyEvent(e); } } }
+    static final class ViewRootDispatch { static void key(KeyEvent e) { if (ViewRoot.keyTarget() != null) ViewRoot.dispatchKey(e); else { Activity a = top(); if (a != null) a.dispatchKeyEvent(e); } } }
 }

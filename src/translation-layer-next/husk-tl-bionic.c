@@ -5,6 +5,7 @@
  * linking calls.
  */
 #define _DARWIN_C_SOURCE
+#include <CoreFoundation/CoreFoundation.h>
 #include "husk-tl-bionic.h"
 
 #include <crt_externs.h>
@@ -107,7 +108,7 @@ void tl_note_once(const char *what)
 static const struct { const char *k, *v; } k_props[] = {
     { "ro.build.version.sdk", "34" }, { "ro.build.version.release", "14" },
     { "ro.build.version.release_or_codename", "14" }, { "ro.build.version.codename", "REL" },
-    { "ro.build.version.incremental", "11000000" }, { "ro.build.version.security_patch", "2024-05-05" },
+    { "ro.build.version.incremental", "11000000" }, { "ro.build.version.security_patch", "2026-10-05" },
     { "ro.build.id", "UP1A.231105.001" }, { "ro.build.display.id", "UP1A.231105.001" },
     { "ro.build.type", "user" }, { "ro.build.tags", "release-keys" },
     { "ro.build.fingerprint", "google/shiba/shiba:14/UP1A.231105.001/11000000:user/release-keys" },
@@ -125,8 +126,34 @@ static const struct { const char *k, *v; } k_props[] = {
     { "ro.system.build.version.sdk", "34" }, { "ro.product.first_api_level", "34" },
 };
 
+/* persist.sys.timezone and persist.sys.locale follow the phone's own (Java's TimeZone already does), so native code and Java agree */
+static char g_host_tz[96], g_host_locale[48];
+static void host_props_fill(void)
+{
+    CFTimeZoneRef tz = CFTimeZoneCopySystem();
+    if (tz) { CFStringRef n = CFTimeZoneGetName(tz); if (n) CFStringGetCString(n, g_host_tz, sizeof(g_host_tz), kCFStringEncodingUTF8); CFRelease(tz); }
+    CFArrayRef langs = CFLocaleCopyPreferredLanguages();
+    if (langs) {
+        if (CFArrayGetCount(langs) > 0) CFStringGetCString((CFStringRef)CFArrayGetValueAtIndex(langs, 0), g_host_locale, sizeof(g_host_locale), kCFStringEncodingUTF8);
+        CFRelease(langs);
+    }
+}
+static const char *host_prop(const char *name)
+{
+    if (strncmp(name, "persist.sys.", 12) && strcmp(name, "ro.product.locale")) return NULL;
+    if (getenv("HXT_NOTZ") && !strcmp(name, "persist.sys.timezone")) return NULL;
+    if (getenv("HXT_NOLOC") && strcmp(name, "persist.sys.timezone")) return NULL;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, host_props_fill);
+    if (!strcmp(name, "persist.sys.timezone")) return g_host_tz[0] ? g_host_tz : NULL;
+    if (!strcmp(name, "persist.sys.locale") || !strcmp(name, "ro.product.locale")) return g_host_locale[0] ? g_host_locale : NULL;
+    return NULL;
+}
+
 const char *tl_sysprop(const char *name)
 {
+    const char *h = host_prop(name);
+    if (h) return h;
     for (size_t i = 0; i < sizeof(k_props) / sizeof(k_props[0]); i++) if (!strcmp(k_props[i].k, name)) return k_props[i].v;
     return NULL;
 }
@@ -191,6 +218,14 @@ static int bionic___system_property_get(const char *name, char *value)
         return (int)strlen(value);
     }
     const char *v = name ? tl_sysprop(name) : NULL;
+    /* TL_SYSPROPS="key=value;key=value" (host tests): properties an app reads for its own debugging (debug.mono.log) */
+    static __thread char over[92];
+    const char *env = name ? getenv("TL_SYSPROPS") : NULL;
+    for (const char *p = env; p && *p; ) {
+        const char *end = strchr(p, ';'); size_t l = end ? (size_t)(end - p) : strlen(p), nl = strlen(name);
+        if (l > nl && !strncmp(p, name, nl) && p[nl] == '=') { snprintf(over, sizeof(over), "%.*s", (int)(l - nl - 1), p + nl + 1); v = over; break; }
+        p = end ? end + 1 : NULL;
+    }
     if (!value) return 0;
     if (!v) { value[0] = 0; return 0; }
     snprintf(value, 92, "%s", v);
@@ -550,6 +585,9 @@ static int bionic_uname(void *buf)
     return 0;
 }
 
+/* the same answer for uname by raw system call (fingerprinting libraries avoid libc: FingerprintJS's libfp in Airbnb) */
+int tl_bionic_uname(void *buf) { return bionic_uname(buf); }
+
 static int bionic_gethostname(char *name, size_t len) { snprintf(name, len, "localhost"); return 0; }
 
 static int bionic_gettid(void)
@@ -652,7 +690,8 @@ static void *dlopen_impl(const char *path, int flags)
         if (!L) dl_fail("dlopen failed: library \"%s\" is not loaded", path);
         return L;
     }
-    if (!strcmp(base, "libvulkan.so") && !tl_vk_available()) { dl_fail("dlopen failed: library \"%s\" not found", path); return NULL; }
+    /* libvulkan.so.1 is the versioned name Godot 4 asks for: the same loader */
+    if ((!strcmp(base, "libvulkan.so") || !strcmp(base, "libvulkan.so.1")) && !tl_vk_available()) { dl_fail("dlopen failed: library \"%s\" not found", path); return NULL; }
     if (tl_bionic_is_system_lib(base)) {
         for (int i = 0; i < g_nsys; i++) if (!strcmp(g_sys_names[i], base)) return &g_sys_handle[i + 1];
         if (g_nsys < 15) { snprintf(g_sys_names[g_nsys], 48, "%s", base); g_nsys++; return &g_sys_handle[g_nsys]; }
@@ -668,8 +707,23 @@ static void *dlopen_impl(const char *path, int flags)
 }
 
 static void *bionic_dlsym(void *handle, const char *name);
-static void *bionic_loader_android_dlopen_ext(const char *path, int flags, const void *info, const void *caller) { (void)info; (void)caller; return bionic_dlopen(path, flags); }
-static void *bionic_android_dlopen_ext(const char *path, int flags, const void *info) { (void)info; return bionic_dlopen(path, flags); }
+/*
+ * android_dlopen_ext with ANDROID_DLEXT_RESERVED_ADDRESS: the library must be loaded into the space the caller reserved, and the caller
+ * reads it there (Chromium's linker finds the RELRO from the headers at the reservation's start). Husk's loader puts a library where it
+ * puts every library (its code is rewritten), so it cannot, and the call fails as bionic's does when a library does not fit: Chromium
+ * then loads with the system linker. A _HINT only (0x2) lets the library go anywhere.
+ */
+static void *bionic_dlopen_ext(const char *path, int flags, const void *info)
+{
+    const uint64_t *dlext_flags = info;
+    if (dlext_flags && (*dlext_flags & 1)) {
+        dl_fail("dlopen failed: \"%s\" cannot be loaded at a reserved address here", path ? path : "(null)");
+        return NULL;
+    }
+    return bionic_dlopen(path, flags);
+}
+static void *bionic_loader_android_dlopen_ext(const char *path, int flags, const void *info, const void *caller) { (void)caller; return bionic_dlopen_ext(path, flags, info); }
+static void *bionic_android_dlopen_ext(const char *path, int flags, const void *info) { return bionic_dlopen_ext(path, flags, info); }
 static void *bionic_loader_dlsym(void *handle, const char *name, const void *caller) { (void)caller; return bionic_dlsym(handle, name); }
 static void *bionic_loader_dlvsym(void *handle, const char *name, const char *ver, const void *caller) { (void)ver; (void)caller; return bionic_dlsym(handle, name); }
 
@@ -687,7 +741,10 @@ static void *bionic_dlsym(void *handle, const char *name)
     } else if ((sysh *)handle >= g_sys_handle && (sysh *)handle < g_sys_handle + 16) {
         r = tl_bionic_find(name);
     } else {
-        r = tl_ld_sym((tl_lib *)handle, name);
+        /* the library, then what it needs, breadth-first, as bionic's dlsym: .NET asks libicui18n for ucurr_forLocale, which
+           libicuuc (its dependency) defines */
+        void *tl_ld_sym_deep(tl_lib *lib, const char *name, tl_lib **found_in);
+        r = tl_ld_sym_deep((tl_lib *)handle, name, NULL);
     }
     if (getenv("TL_DL_TRACE")) tl_log_line("dl: dlsym(%s) -> %s", name, r ? "found" : "missing");
     if (!r) dl_fail("undefined symbol: %s", name);
@@ -890,7 +947,7 @@ bool tl_bionic_is_system_lib(const char *soname)
     static const char *const sys[] = {
         "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libEGL.so", "libGLESv1_CM.so",
         "libGLESv2.so", "libGLESv3.so", "libz.so", "libmediandk.so", "libOpenSLES.so", "libaaudio.so",
-        "libvulkan.so", "libnativewindow.so", "libjnigraphics.so", "libcamera2ndk.so", "libstdc++.so",
+        "libvulkan.so", "libvulkan.so.1", "libnativewindow.so", "libjnigraphics.so", "libcamera2ndk.so", "libstdc++.so",
         /* the rest of the NDK's libraries an app may list as needed without calling much in them (Roblox needs OpenMAX AL) */
         "libOpenMAXAL.so", "libneuralnetworks.so", "libbinder_ndk.so", "libsync.so", "libamidi.so",
         /* the Java runtime's: answered by Husk (husk-tl-dvm-jvm.c), never loaded */ "libopenjdkjvm.so", "libdl_android.so", "libart.so", NULL };

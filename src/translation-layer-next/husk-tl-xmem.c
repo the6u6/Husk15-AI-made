@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "husk-tl-xmem.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -28,16 +29,17 @@ void tl_log_line(const char *fmt, ...);
 static struct {
     uint8_t *rx, *rw;
     size_t size, used;
-    bool open;
+    bool open, shared;
     pthread_mutex_t lock;
 } g_x = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 #if defined(__APPLE__)
 /*
  * Executable memory a process makes for itself, on a device that does not need a debugger to hand it out: one where the kernel lets a process that is marked as debugged
- * (CS_DEBUGGED) run pages it wrote. That is what a jailbreak does when it is told to allow JIT in apps (Dopamine marks every app it launches as debugged), what
- * TrollStore's enable-jit does (its root helper attaches with ptrace and lets go, which leaves the flag set), and what a debugger's attach does on an iOS before TXM. It is
- * the way UTM gets its JIT there too: an anonymous read+execute mapping, and a read+write alias of the same pages made with vm_remap.
+ * (CS_DEBUGGED) run pages it wrote. That is what jailbreak environments provide, what TrollStore's enable-jit does
+ * (its root helper attaches with ptrace and lets go, leaving the process in the allow-invalid/debugged state), and what a debugger attach does on iOS versions where that state is sufficient for JIT:
+ * an anonymous mapping allocated with RWX max protection, a read+write alias made with vm_remap, and the executable mapping demoted to read+execute via vm_protect
+ * to work around W^X restrictions.
  *
  * The two views sit side by side, the alias right after the executable one, because the loader reaches one from the other with adrp (+-4 GiB). Nothing is trusted until a
  * function written through the alias has been called through the executable view; a guard turns a refusal into a failure rather than a crash.
@@ -81,7 +83,7 @@ static bool grant_self(size_t host_bytes, char *err, size_t errlen)
 {
     uint32_t flags = 0;
     bool debugged = csops(getpid(), TL_CS_OPS_STATUS, &flags, sizeof(flags)) == 0 && (flags & TL_CS_DEBUGGED);
-    static const int how[2][2] = { { PROT_READ | PROT_EXEC, 0 }, { PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT } };
+    static const int how[2][2] = { { PROT_READ | PROT_WRITE | PROT_EXEC, 0 }, { PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT } };
     int last_errno = 0;
     for (size_t size = (host_bytes + TL_XMEM_PAGE - 1) & ~(size_t)(TL_XMEM_PAGE - 1); size >= (64u << 20); size /= 2) {
         uint8_t *base = mmap(NULL, size * 2, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -92,7 +94,9 @@ static bool grant_self(size_t host_bytes, char *err, size_t errlen)
             vm_address_t alias = (vm_address_t)(uintptr_t)(base + size);
             vm_prot_t cur, max;
             kern_return_t kr = vm_remap(mach_task_self(), &alias, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)(uintptr_t)rx, FALSE, &cur, &max, VM_INHERIT_NONE);
-            if (kr != KERN_SUCCESS || vm_protect(mach_task_self(), alias, size, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+            if (kr != KERN_SUCCESS ||
+                vm_protect(mach_task_self(), alias, size, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS ||
+                vm_protect(mach_task_self(), (vm_address_t)(uintptr_t)rx, size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
                 last_errno = EPERM;
                 mmap(base, size * 2, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
                 continue;
@@ -115,7 +119,7 @@ static bool grant_self(size_t host_bytes, char *err, size_t errlen)
 }
 #endif
 
-#if defined(__APPLE__) && !TARGET_OS_OSX
+#if defined(__APPLE__) && !TARGET_OS_OSX && !TARGET_OS_SIMULATOR
 /* The loader retargets code at the writable view with adrp (+-4 GiB). A region whose writable alias the kernel placed anywhere
  * (VM_FLAGS_ANYWHERE: hundreds of GiB away on iOS 27) gets a second alias of the same pages next to the executable view: a local
  * vm_remap, which needs no debugger. Free addresses after the region, then before it, in 16 MiB steps out to 2 GiB. */
@@ -194,6 +198,7 @@ static bool open_platform(size_t host_bytes, char *err, size_t errlen)
         g_x.rx = m->rx_addr;
         g_x.rw = m->rw_addr;
         g_x.size = m->size;
+        g_x.shared = true;
         near_alias();
         return true;
     }
@@ -224,18 +229,21 @@ static bool open_platform(size_t host_bytes, char *err, size_t errlen)
         snprintf(err, errlen, "mmap of %zu MiB failed: %s", (size * 2) >> 20, strerror(errno));
         return false;
     }
-    uint8_t *rw = base;
+    /* the executable view first and the writable one after it, as on a phone: code that decodes its own adrp to find a slot
+     * (Mono's PLT entries, tramp-arm64.c) takes the displacement as positive */
+    uint8_t *rw = base + size;
     if (mprotect(rw, size, PROT_READ | PROT_WRITE) != 0) {
         snprintf(err, errlen, "mprotect(RW) failed: %s", strerror(errno));
         munmap(base, size * 2);
         return false;
     }
 #if defined(__APPLE__)
-    mach_vm_address_t alias = (mach_vm_address_t)(uintptr_t)(base + size);
+    /* vm_remap, not mach_vm_remap: the iOS SDK's <mach/mach_vm.h> is an #error since SDK 27; on arm64 the vm_* types are 64-bit, so they agree. */
+    vm_address_t alias = (vm_address_t)(uintptr_t)base;
     vm_prot_t cur, max;
-    kern_return_t kr = mach_vm_remap(mach_task_self(), &alias, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                                     mach_task_self(), (mach_vm_address_t)(uintptr_t)rw, FALSE,
-                                     &cur, &max, VM_INHERIT_NONE);
+    kern_return_t kr = vm_remap(mach_task_self(), &alias, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                mach_task_self(), (vm_address_t)(uintptr_t)rw, FALSE,
+                                &cur, &max, VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS) {
         snprintf(err, errlen, "mach_vm_remap failed (%d)", kr);
         munmap(base, size * 2);
@@ -261,6 +269,11 @@ static bool open_platform(size_t host_bytes, char *err, size_t errlen)
 bool tl_xmem_open(size_t host_bytes, char *err, size_t errlen)
 {
     bool ok = true;
+    /* TL_NO_XMEM=1: there is no executable memory to be had, as on a phone with no JIT (Mac tests of Husk 3.2's dylibs) */
+    if (getenv("TL_NO_XMEM")) {
+        if (err && errlen) snprintf(err, errlen, "executable memory is turned off (TL_NO_XMEM)");
+        return false;
+    }
     pthread_mutex_lock(&g_x.lock);
     if (!g_x.open) {
         char local[160] = "";
@@ -275,12 +288,24 @@ bool tl_xmem_open(size_t host_bytes, char *err, size_t errlen)
     return ok;
 }
 
+static bool (*g_reserve)(size_t);
+static void find_reserve(void) { g_reserve = (bool (*)(size_t))dlsym(RTLD_DEFAULT, "husk_ios_jit_reserve_bottom"); }
+
+/* Takes the region up to `end` from the bottom, unless QEMU holds that part of it (husk-ios-jit.c). No QEMU, no limit. */
+bool tl_jit_reserve_bottom(size_t end)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, find_reserve);
+    return !g_reserve || g_reserve(end);
+}
+
 bool tl_xmem_alloc(size_t bytes, uint8_t **rx, uint8_t **rw)
 {
     size_t n = (bytes + TL_XMEM_PAGE - 1) & ~(size_t)(TL_XMEM_PAGE - 1);
     bool ok = false;
     pthread_mutex_lock(&g_x.lock);
-    if (g_x.open && n <= g_x.size - g_x.used) {
+    /* StikDebug's region is QEMU's too: Android, when it runs, holds the top of it (husk-ios-jit.c) */
+    if (g_x.open && n <= g_x.size - g_x.used && (!g_x.shared || tl_jit_reserve_bottom(g_x.used + n))) {
         if (rx) *rx = g_x.rx + g_x.used;
         if (rw) *rw = g_x.rw + g_x.used;
         g_x.used += n;

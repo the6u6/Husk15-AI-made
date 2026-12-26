@@ -101,7 +101,7 @@ enum AppClip {
             safari.dismissButtonStyle = .done
             safari.presentationController?.delegate = server
             server.retainUntilDismissed(safari)
-            topController()?.present(safari, animated: true)
+            HuskTop.present(safari)
         }
     }
 

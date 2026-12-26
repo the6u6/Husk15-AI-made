@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import SwiftUI
 
-/// The FAQ tab: common problems and what to do about them, so a user stuck on JIT or on an app
-/// that will not open has an answer without leaving Husk.
+/// Help: common problems and what to do about them, so a user stuck on JIT or on an app that will not open has an answer
+/// without leaving Husk. A page in Settings (it was a tab of its own; four tabs read simpler than five).
 struct FAQTab: View {
     @State private var query = ""
 
@@ -16,8 +16,7 @@ struct FAQTab: View {
     }
 
     var body: some View {
-        NavigationView {
-            List {
+            HuskPageList {
                 ForEach(sections) { s in
                     Section {
                         ForEach(s.items) { item in FAQRow(item: item, expanded: !query.isEmpty) }
@@ -27,15 +26,11 @@ struct FAQTab: View {
                 }
                 if sections.isEmpty {
                     Text("Nothing matches “\(query)”. Open Settings › About › Open Console to see what Husk is doing.")
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("FAQ")
-            // .searchable is iOS 15. huskSearchBar is the older search field, and
-            // it wraps its content rather than decorating it, which is why it goes
-            // here and not on the NavigationView.
-            .huskSearchBar(text: $query, prompt: "Search problems")
-        }
+            .navigationTitle("Help")
+            .searchable(text: $query, prompt: "Search problems")
     }
 }
 
@@ -48,7 +43,7 @@ private struct FAQRow: View {
         DisclosureGroup(isExpanded: Binding(get: { open || expanded }, set: { open = $0 })) {
             Text(.init(item.answer))
                 .font(.subheadline)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 4)
         } label: {
@@ -69,7 +64,7 @@ enum FAQ {
                        + "Without it, Husk can show your library but cannot start Android or a game."),
             Item(question: "Which way of turning on JIT should I use?",
                  answer: "• **iOS 27 or later:** Settings › JIT › Pair on this iPhone. No computer needed.\n"
-                       + "• **iOS 26:** StikJIT (built in) with a pairing file made on a computer, plus LocalDevVPN. Not in this build — the helper needs a 26.0 deployment target, which an iOS 14 floor cannot be compiled against.\n"
+                       + "• **iOS 26:** StikJIT (built in) with a pairing file made on a computer, plus LocalDevVPN.\n"
                        + "• **Older iOS, or Husk inside LiveContainer:** the StikDebug app.\n"
                        + "• **Installed with TrollStore:** TrollStore, with its URL Scheme setting on.\n"
                        + "• **Jailbroken with Dopamine:** turn on JIT for apps in the jailbreak's settings."),
@@ -112,10 +107,14 @@ enum FAQ {
                        + "Your library, apps and saves are kept."),
         ]),
         Section(title: "Apps and Games", symbol: "gamecontroller.fill", items: [
+            Item(question: "How do I add a PS4 game?",
+                 answer: "Tap + and pick a fake package (.pkg), a folder of packages, or an extracted game folder (eboot.bin and sce_sys). "
+                       + "Husk installs it into PS4 Games in Files, and an update package goes beside the game it updates. "
+                       + "Retail packages are locked to a PS4 and do not install. PS4 games need iOS 17.4 or later."),
             Item(question: "An app will not open",
                  answer: "Open its page in the Library. Husk says why it stopped:\n"
                        + "• **Protected app:** it checks that it is on a real Android phone, or uses anti-cheat or DRM. Husk does not get around these.\n"
-                       + "• **Wrong kind of CPU code:** the APK only has 32-bit code. Find an arm64 (arm64-v8a) version.\n"
+                       + "• **Wrong kind of CPU code:** the APK only has x86 or another non-ARM architecture. Find an ARM (arm64-v8a or armeabi-v7a) version.\n"
                        + "• **Incomplete app or missing game data:** the APK needs its split files or an OBB. Import the full .apks, .xapk or .apkm.\n"
                        + "• **Needs Google:** the app requires a Google account or Play services Husk cannot provide.\n"
                        + "• **Uses something Husk does not have yet:** share the report so it can be added."),
