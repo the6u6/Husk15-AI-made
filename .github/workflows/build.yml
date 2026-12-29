@@ -27,25 +27,22 @@ on:
   workflow_dispatch:
     inputs:
       runner-image:
-        # Two valid pairs, and they are not interchangeable:
+        # Valid pairs (runner image must match Xcode):
         #
-        #   macos-26 + Xcode 26.x  the 15.0 configuration. Xcode 26 cannot be
-        #                           installed on a host below macOS 26.2, so no
-        #                           other image will do.
+        #   macos-15 + Xcode 16.4  default for this fork (iOS 15.0 target). More
+        #                           available than macos-26 on GitHub-hosted runners.
+        #   macos-26 + Xcode 26.x  also works for the 15.0 configuration, but can
+        #                           queue longer / be unavailable on some plans.
         #   macos-14 + Xcode 15.4  the iOS 14 experiment (IOS14-EXPERIMENT.md).
-        #                           An iOS 14 deployment target needs the iOS
-        #                           17.5 SDK, which only Xcode 15.x ships, and
-        #                           Xcode 15.x runs on Sonoma and nothing newer.
-        #
-        # macos-14 is unsupported by GitHub from 2026-11-02.
+        #                           macos-14 is unsupported by GitHub from 2026-11-02.
         description: "Runner image. Must match the Xcode below"
         type: choice
-        default: macos-26
-        options: [macos-26, macos-15, macos-14]
+        default: macos-15
+        options: [macos-15, macos-26, macos-14]
       xcode-version:
         description: "Xcode version. Pinned, not latest-stable, so CI stays reproducible. Use 15.4 for the iOS 14 experiment."
         type: string
-        default: "26.6"
+        default: "16.4"
       # The iOS 14 experiment needs three inputs set together: macos-14,
       # xcode-version 15.4, and clang15-patches yes. These three are the whole
       # experiment; the defaults are the working 15.0 build.
@@ -364,7 +361,7 @@ jobs:
   # ------------------------------------------------------------------- build
   build:
     name: build IPA and tipa
-    runs-on: ${{ inputs['runner-image'] || github.event.inputs['runner-image'] || 'macos-26' }}
+    runs-on: ${{ inputs['runner-image'] || github.event.inputs['runner-image'] || 'macos-15' }}
     # 6 hours is the hard ceiling on a macOS runner. A cold build is long but
     # comfortably inside it; raise this only if the cache is being ignored.
     timeout-minutes: 355
